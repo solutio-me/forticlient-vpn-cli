@@ -14,8 +14,8 @@
 #   cp config.example ~/.config/vpn-cli/config && chmod 600 ~/.config/vpn-cli/config
 # Depois 'vpn profile migrate' converte-o no perfil 'default'.
 
-# Backend: scutil (IKEv2 nativo do macOS). Ver `vpn help` para a lista.
-BACKEND=scutil
+# Backend: o `vpn` e dedicado ao FortiClient (unico backend desde 0.17.0).
+BACKEND=forticlient
 
 # Tempo maximo (segundos) para "Connected" / "Disconnected"
 CONNECT_TIMEOUT=60
@@ -33,17 +33,11 @@ ROUTE_PROBE_IP=
 DNS_TEST_NAME=
 DNS_TIMEOUT=5
 
-# --- scutil -----------------------------------------------------------------
-# Nome exato do servico em `scutil --nc list` (perfil .mobileconfig IKEv2).
-# Servicos do FortiClient (com.fortinet.*) sao recusados.
-SCUTIL_SERVICE="Example IKEv2"
-
 # --- forticlient ----------------------------------------------------------------
 # Liga/desliga um perfil que ja existe no FortiClient, pelo socket de controlo
 # dele (connect = msgtype 1, disconnect = 5; corpo = struct ipsec_conn_config
 # de tamanho fixo). No modo simulado so mostra as mensagens (codigo de saida 11);
 # no modo real envia-as. O estado e sempre lido localmente.
-#BACKEND=forticlient
 # dry-run (omissao): so mostra as mensagens. real: envia ao fctctld (0.9.0).
 # O CONNECT leva os valores do perfil real (docs/re-fctctld.md sec. 12.1, nos
 # offsets do sec. 13, incluindo a fase 2); o

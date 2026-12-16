@@ -1,11 +1,11 @@
 #!/bin/zsh
 # vpn: liga, desliga e consulta a VPN por comando (macOS).
 #
-# Backends (escolhidos no ficheiro de configuracao, ver README.md):
-#   scutil       servico VPN nativo do macOS (IKEv2), via `scutil --nc`
+# Backend (BACKEND no ficheiro de configuracao, ver README.md):
 #   forticlient  perfil do FortiClient, via o socket de controlo dele
 #                (SO SIMULADO nesta versao: monta e mostra as mensagens)
-# Para acrescentar um backend, ver "Contrato dos backends" abaixo e o README.
+# A arquitetura de backends (contrato be_<nome>_*) mantem-se para evolucao
+# futura; ver "Contrato dos backends" abaixo e o README.
 #
 # Nenhum segredo e lido nem guardado aqui: credenciais ficam no Keychain.
 
@@ -15,7 +15,7 @@ umask 077
 zmodload zsh/system      # zsystem flock: um so `up` de cada vez
 zmodload zsh/datetime    # EPOCHREALTIME, para o request_id
 
-readonly VPN_CLI_VERSION="0.16.1"
+readonly VPN_CLI_VERSION="0.17.0"
 
 # --- Codigos de saida (documentados no README) -----------------------------
 readonly EX_OK=0            # sucesso / ligado (status)
@@ -49,6 +49,8 @@ CONFIG_FILE="${VPN_CLI_CONFIG:-}"
 SELECTED_PROFILE=""        # definido por -p/--profile; so resolve_config_file o le
 PROFILE_NAME=""            # nome do perfil em uso (vazio = config legado/exato); isola o Keychain (#12)
 LOG_FILE="${VPN_CLI_LOG:-$HOME/Library/Logs/vpn-cli.log}"
+# Binario scutil do macOS: usado so para DETETAR o servico NE do FortiClient
+# (forticlient_active); nao e um backend (o backend scutil saiu em 0.17.0).
 SCUTIL_BIN="${VPN_CLI_SCUTIL:-/usr/sbin/scutil}"
 VPN_CLI_ROOT="${0:A:h:h}"
 CACHE_DIR="${VPN_CLI_CACHE:-$HOME/Library/Caches/vpn-cli}"
@@ -64,7 +66,6 @@ CFG=(
   ROUTE_PROBE_IP        ""
   DNS_TEST_NAME         ""
   DNS_TIMEOUT           "5"
-  SCUTIL_SERVICE        ""
   FORTICLIENT_MODE          "dry-run"
   FORTICLIENT_VPNNAME       ""
   FORTICLIENT_SERVER        ""
@@ -98,7 +99,10 @@ readonly ALLOWED_KEYS=(${(k)CFG})
 # 0.14.5: FORTICLIENT_FCTUID (a identidade EAP em SSO, um id da maquina) idem.
 readonly SENSITIVE_KEYS=(FORTICLIENT_USER FORTICLIENT_FCTUID)
 # Chaves retiradas: aceites no config mas ignoradas, com aviso no up (0.14.5).
-readonly DEPRECATED_KEYS=(FORTICLIENT_SAML_UID)
+# SCUTIL_SERVICE saiu em 0.17.0 com o backend scutil: aceita-se aqui (em vez de
+# "chave desconhecida") para que um config antigo chegue a validate_config e
+# receba o erro claro de migracao de BACKEND=scutil, em vez de rebentar no parse.
+readonly DEPRECATED_KEYS=(FORTICLIENT_SAML_UID SCUTIL_SERVICE)
 typeset -ga CFG_DEPRECATED=()
 # Referencias ao Keychain (0.12.0): o nome tem "PSK"/"KEYCHAIN", mas o valor e
 # so yes/no, um nome de servico/conta ou o caminho de um keychain.
@@ -141,7 +145,7 @@ readonly CFG_KEYCHAIN_REF_KEYS=(FORTICLIENT_PSK_FROM_KEYCHAIN FORTICLIENT_PSK_SE
 # O nucleo trata de: config, espera com timeout, deteccao do FortiClient,
 # verificacao de rota e DNS, codigos de saida e log.
 # =============================================================================
-readonly BACKENDS=(scutil forticlient)
+readonly BACKENDS=(forticlient)
 readonly BE_REQUIRED=(validate preflight state start stop label tunnel_iface)
 
 be() {   # be <operacao> [args...]: chama a operacao do backend configurado
@@ -150,36 +154,6 @@ be() {   # be <operacao> [args...]: chama a operacao do backend configurado
   "$fn" "$@"
 }
 be_has() { (( $+functions[be_${CFG[BACKEND]}_$1] )) }
-
-# --- Backend: scutil ---------------------------------------------------------
-be_scutil_validate() {
-  [[ -n "${CFG[SCUTIL_SERVICE]}" ]] || die $EX_CONFIG "SCUTIL_SERVICE e obrigatorio com BACKEND=scutil"
-  [[ "${CFG[SCUTIL_SERVICE]}" != *[$'\n\r\t"']* ]] || die $EX_CONFIG "SCUTIL_SERVICE contem caracteres invalidos"
-}
-
-be_scutil_preflight() {
-  local svc="${CFG[SCUTIL_SERVICE]}" list
-  list=$("$SCUTIL_BIN" --nc list 2>/dev/null) || die $EX_BACKEND "scutil --nc list falhou ($SCUTIL_BIN)"
-  local entry=$(print -r -- "$list" | grep -F -- "\"$svc\"")
-  [[ -n "$entry" ]] || die $EX_BACKEND "servico VPN '$svc' nao existe (ver: scutil --nc list)"
-  if [[ "$entry" == *com.fortinet.* ]]; then
-    die $EX_CONFIG "o servico '$svc' pertence ao FortiClient; este comando nao controla o FortiClient (use o app)"
-  fi
-}
-
-be_scutil_state() {
-  local s
-  s=$("$SCUTIL_BIN" --nc status "${CFG[SCUTIL_SERVICE]}" 2>/dev/null | head -n 1)
-  case "$s" in
-    Connected|Connecting|Disconnecting|Disconnected) print -r -- "$s" ;;
-    *) print -r -- "Disconnected" ;;
-  esac
-}
-
-be_scutil_start()        { "$SCUTIL_BIN" --nc start "${CFG[SCUTIL_SERVICE]}" >/dev/null 2>&1 }
-be_scutil_stop()         { "$SCUTIL_BIN" --nc stop  "${CFG[SCUTIL_SERVICE]}" >/dev/null 2>&1 }
-be_scutil_label()        { print -r -- "scutil (servico \"${CFG[SCUTIL_SERVICE]}\")" }
-be_scutil_tunnel_iface() { print -r -- '(utun|ipsec)<->' }
 
 # --- Backend: forticlient (SO SIMULADO) ---------------------------------------
 # Controla um perfil do FortiClient pelo socket de controlo que o FortiTray usa
@@ -1336,7 +1310,6 @@ profile_list() {
     be=$(grep -E '^[[:space:]]*BACKEND=' "$PROFILE_DIR/$p" 2>/dev/null | tail -n1 | sed 's/^[^=]*=//;s/^["'\'']//;s/["'\'']$//')
     case "$be" in
       forticlient) srv=$(grep -E '^[[:space:]]*FORTICLIENT_SERVER=' "$PROFILE_DIR/$p" 2>/dev/null | tail -n1 | sed 's/^[^=]*=//') ;;
-      scutil)      srv=$(grep -E '^[[:space:]]*SCUTIL_SERVICE=' "$PROFILE_DIR/$p" 2>/dev/null | tail -n1 | sed 's/^[^=]*=//;s/^["'\'']//;s/["'\'']$//') ;;
       *)           srv="" ;;
     esac
     printf '%s %-20s %-12s %s\n' "$mark" "$p" "${be:-?}" "$srv"
@@ -1596,6 +1569,9 @@ load_config() {
 validate_config() {
   local b="${CFG[BACKEND]}"
   [[ -n "$b" ]] || die $EX_CONFIG "BACKEND nao definido (${(j:, :)BACKENDS})"
+  if [[ "$b" == scutil ]]; then
+    die $EX_CONFIG "o backend 'scutil' foi removido em 0.17.0; este CLI e dedicado ao FortiClient. Migre o config/perfil para BACKEND=forticlient (e remova a chave SCUTIL_SERVICE)"
+  fi
   (( ${BACKENDS[(Ie)$b]} )) || die $EX_CONFIG "BACKEND invalido (${(j:, :)BACKENDS})"
   local op
   for op in $BE_REQUIRED; do

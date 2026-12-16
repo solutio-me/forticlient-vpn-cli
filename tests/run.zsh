@@ -22,7 +22,10 @@ export VPN_CLI_SAML_BASE=http://127.0.0.1:1 VPN_CLI_SAML_OPEN=$T/no-browser
 mkdir -p $FAKE_DIR
 pass=0 fail=0
 
-# reset_fake [estado-scutil] [forti]
+# reset_fake [estado-legado] [forti]
+# 1.o arg: estado do servico IPSec "Test VPN" no scutil falso (legado do backend
+#   scutil, removido em 0.17.0; hoje so o backend 'demo' le estado, de demo_state).
+# 2.o arg: estado do servico NE do FortiClient (detecao via `scutil --nc list`).
 reset_fake() {
   command rm -f $FAKE_DIR/*(N)
   print -r -- "${1:-Disconnected}" > $FAKE_DIR/state
@@ -70,7 +73,10 @@ not_contains() { [[ "$OUT" != *"$2"* ]] && ok "$1" || ko "$1: nao devia ter '$2'
 called()       { grep -qF -- "$2" $FAKE_DIR/calls && ok "$1" || ko "$1" "$(cat $FAKE_DIR/calls)" }
 not_called()   { ! grep -qF -- "$2" $FAKE_DIR/calls && ok "$1" || ko "$1" "$(cat $FAKE_DIR/calls)" }
 
-SC=$'BACKEND=scutil\nSCUTIL_SERVICE="Test VPN"\nCONNECT_TIMEOUT=5\nDISCONNECT_TIMEOUT=5'
+# Config minima valida do unico backend (forticlient), em dry-run. Serve de
+# veiculo para os testes de nucleo (parse, validacao, segredos, rota). O PSK/PASS
+# do Keychain ficam desligados: o dry-run nem os leria, mas evita qualquer duvida.
+FC0=$'BACKEND=forticlient\nFORTICLIENT_VPNNAME=testvpn\nFORTICLIENT_SERVER=vpn.example.org\nFORTICLIENT_PSK_FROM_KEYCHAIN=no\nFORTICLIENT_PASS_FROM_KEYCHAIN=no'
 reset_fake
 
 print "== argumentos"
@@ -82,119 +88,68 @@ print "== configuracao"
 command rm -f $VPN_CLI_CONFIG
 expect "config em falta"            3 $VPN status
 cfg "BACKEND=wireguard";            expect "backend invalido" 3 $VPN status
-cfg "BACKEND=scutil";               expect "SCUTIL_SERVICE em falta" 3 $VPN status
-cfg $'BACKEND=scutil\nSCUTIL_SERVICE=x\nFOO=1'; expect "chave desconhecida" 3 $VPN status
-cfg $'BACKEND=scutil\nSCUTIL_SERVICE=x\nCONNECT_TIMEOUT=abc'; expect "timeout invalido" 3 $VPN status
-cfg $'BACKEND=scutil\nSCUTIL_SERVICE=x\nCHECK_ROUTE=192.168.100.0'; expect "CHECK_ROUTE invalido" 3 $VPN status
-cfg $'BACKEND=scutil\nSCUTIL_SERVICE=x\n$(touch '$T$'/pwn)'; expect "linha com codigo" 3 $VPN status
+cfg "BACKEND=scutil";               expect "BACKEND=scutil retirado -> erro de migracao" 3 $VPN status; contains "mensagem de migracao do scutil" "removido em 0.17.0"
+cfg $'BACKEND=scutil\nSCUTIL_SERVICE=Legado'; expect "scutil legado (com SCUTIL_SERVICE) -> erro de migracao" 3 $VPN status; contains "migracao aponta forticlient" "BACKEND=forticlient"
+cfg "$FC0"$'\nFOO=1'; expect "chave desconhecida" 3 $VPN status
+cfg "$FC0"$'\nCONNECT_TIMEOUT=abc'; expect "timeout invalido" 3 $VPN status
+cfg "$FC0"$'\nCHECK_ROUTE=192.168.100.0'; expect "CHECK_ROUTE invalido" 3 $VPN status
+cfg "$FC0"$'\n$(touch '$T$'/pwn)'; expect "linha com codigo" 3 $VPN status
 [[ ! -e $T/pwn ]] && ok "linha com codigo nao executou" || ko "linha com codigo executou"
-cfg "$SC"; chmod 666 $VPN_CLI_CONFIG; expect "config com escrita global" 3 $VPN status
+cfg "$FC0"; chmod 666 $VPN_CLI_CONFIG; expect "config com escrita global" 3 $VPN status
 cfg $'BACKEND=openfortivpn\nOFV_HOST=vpn.example.org'; expect "backend openfortivpn retirado" 3 $VPN status
-cfg $'BACKEND=scutil\nSCUTIL_SERVICE=x\nOFV_HOST=vpn.example.org'; expect "chaves OFV_* desconhecidas" 3 $VPN status
+cfg "$FC0"$'\nOFV_HOST=vpn.example.org'; expect "chaves OFV_* desconhecidas" 3 $VPN status
 expect "subcomando sudoers retirado" 2 $VPN sudoers
 expect "subcomando launchd-plist retirado" 2 $VPN launchd-plist
 
 print "== M1: segredos nunca no ecra nem no log"
 : > $VPN_CLI_LOG
 for line in 'VPN_PASSWORD=s3gr3d0XYZ' 'password=s3gr3d0XYZ' 'VPN_PASSWORD = s3gr3d0XYZ' 'otp: s3gr3d0XYZ' 'Ofv_Psk=s3gr3d0XYZ'; do
-  cfg $'BACKEND=scutil\nSCUTIL_SERVICE=x\n'"$line"
+  cfg "$FC0"$'\n'"$line"
   expect "recusa '${line%%[=:]*}'" 3 $VPN status; not_contains "sem segredo no ecra" "s3gr3d0XYZ"
 done
 ! grep -q s3gr3d0XYZ $VPN_CLI_LOG && ok "sem segredo no log" || ko "segredo no log"
 [[ "$(stat -f %Lp $VPN_CLI_LOG)" == 600 ]] && ok "log com modo 600" || ko "log com modo $(stat -f %Lp $VPN_CLI_LOG)"
 
 print "== B1: permissoes seguem links"
-print -r -- "$SC" > $T/real-config; chmod 666 $T/real-config
+print -r -- "$FC0" > $T/real-config; chmod 666 $T/real-config
 command rm -f $VPN_CLI_CONFIG; ln -s $T/real-config $VPN_CLI_CONFIG
 expect "symlink para ficheiro 666 recusado" 3 $VPN status
 command rm -f $VPN_CLI_CONFIG
 
 print "== B3: ROUTE_PROBE_IP por omissao"
 for pair in 192.168.100.0/24:192.168.100.1 10.1.1.10/32:10.1.1.10 10.1.1.255/32:10.1.1.255 10.1.1.77/24:10.1.1.1 10.0.0.0/8:10.0.0.1; do
-  cfg $'BACKEND=scutil\nSCUTIL_SERVICE="Test VPN"\nCHECK_ROUTE='"${pair%%:*}"
+  cfg "$FC0"$'\nCHECK_ROUTE='"${pair%%:*}"
   expect "probe de ${pair%%:*}" 0 $VPN config; contains "probe de ${pair%%:*} = ${pair#*:}" "ROUTE_PROBE_IP=${pair#*:}"
 done
 
-print "== status (scutil)"
-cfg "$SC"
-reset_fake;                         expect "status desligado"  4 $VPN status;  contains "status mostra FortiClient" "FortiClient: sem tunel"
-expect "status --json"              4 $VPN status --json
-print -r -- "$OUT" | python3 -I -c 'import json,sys; d=json.load(sys.stdin); assert d["state"]=="Disconnected"' && ok "json valido" || ko "json valido" "$OUT"
-reset_fake Connecting;              expect "status a ligar"    10 $VPN status -q
-reset_fake Connected;               expect "status ligado"     0 $VPN status -q
-expect "status opcao invalida"      2 $VPN status --xpto
-
-print "== M3: status valida o servico"
-reset_fake
-cfg $'BACKEND=scutil\nSCUTIL_SERVICE=Inexistente'; expect "status servico inexistente" 8 $VPN status
-cfg $'BACKEND=scutil\nSCUTIL_SERVICE=VPN';         expect "status servico do FortiClient" 3 $VPN status
-cfg "$SC"; fake scutil_fail 1;                     expect "status com scutil a falhar" 8 $VPN status
-reset_fake; VPN_CLI_SCUTIL=/nao/existe expect "status com scutil inexistente" 8 $VPN status
-
-print "== up/down (scutil)"
-cfg "$SC"$'\nCHECK_ROUTE=10.20.0.0/16'
-reset_fake; fake onstart $'Connecting\nConnecting\nConnected'
-expect "up liga mas rota sai pela LAN" 6 $VPN up
-called "up chamou start"            "scutil --nc start Test VPN"
-contains "rota pela LAN detetada"   "NAO sai pelo tunel"
-reset_fake; fake onstart $'Connecting\nConnected'; fake route_iface utun4
-expect "up liga com rota por utun"  0 $VPN up
-reset_fake; fake onstart $'Connecting\nConnected'; fake route_iface ppp0
-expect "B4: ppp0 nao conta para scutil" 6 $VPN up
-contains "6: a mensagem diz que o tunel fica de pe" "LIGADO (o tunel fica de pe), mas a verificacao configurada"
-[[ "$(cat $FAKE_DIR/state)" == Connected ]] && ok "6: o tunel fica mesmo ligado" || ko "6: estado" "$(cat $FAKE_DIR/state)"
-not_called "6: nao chama stop" "--nc stop"
-# 0.14.6: CHECK_ROUTE = rede local (en1) e so um aviso; vazio (omissao) nao verifica.
-cfg "$SC"$'\nCHECK_ROUTE=192.168.100.0/24'
-reset_fake; fake onstart $'Connecting\nConnected'
-expect "CHECK_ROUTE = rede local -> 0" 0 $VPN up; contains "colisao com a rede local: aviso" "e a rede local (en1), nao a da VPN"
-cfg "$SC"; reset_fake; fake onstart $'Connecting\nConnected'
-expect "CHECK_ROUTE vazio (omissao) -> 0" 0 $VPN up; contains "rota nao configurada" "verificacao nao configurada"
-not_called "CHECK_ROUTE vazio nao consulta rotas" "route "
-cfg "$SC"$'\nCHECK_ROUTE=10.20.0.0/16'
-reset_fake; fake onstart Connecting
-expect "up -t invalido"             2 $VPN up --timeout abc
-expect "up timeout"                 5 $VPN up -t 2;   contains "mensagem timeout" "nao ligou em 2s"
-reset_fake; fake onstart $'Connecting\nConnecting\nDisconnected'
-expect "B2: tentativa morre -> 1 sem esperar" 1 $VPN up -t 30; contains "mensagem falhou" "falhou"
-reset_fake; fake onstart Disconnected
-expect "B2: nunca arranca -> 1"     1 $VPN up -t 3
-cfg $'BACKEND=scutil\nSCUTIL_SERVICE="Test VPN"\nCONNECT_TIMEOUT=5\nCHECK_ROUTE=\nDNS_TEST_NAME=intra.example'
-reset_fake Connected; fake dns 10.0.0.53;  expect "dns resolve"      0 $VPN up
-reset_fake Connected;                      expect "dns nao resolve"  6 $VPN up
-reset_fake Connected; fake dns 10.0.0.53; fake dns_sleep 3
-cfg $'BACKEND=scutil\nSCUTIL_SERVICE="Test VPN"\nCHECK_ROUTE=\nDNS_TEST_NAME=intra.example\nDNS_TIMEOUT=1'
-expect "dns lento -> timeout"       6 $VPN up;  contains "mensagem dns timeout" "timeout a resolver"
-
-print "== M6/FortiClient (simulado)"
-cfg "$SC"
-reset_fake Disconnected Connected;  expect "up recusado c/ servico FortiClient ligado" 7 $VPN up; not_called "nao chamou start" "--nc start"
-reset_fake; print "501 /Library/Application Support/Fortinet/FortiClient/bin/iked" > $FAKE_DIR/procs
-expect "up recusado c/ iked"        7 $VPN up
-reset_fake; fake ifconfig_extra $'utun9: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1400\n\tinet 10.0.3.4 --> 10.0.3.4 netmask 0xffffffff'
-expect "status avisa utun 10.0"   4 $VPN status;  contains "FortiClient ativo" "tunel ATIVO"
-cfg $'BACKEND=scutil\nSCUTIL_SERVICE=Inexistente'
-reset_fake;                         expect "up servico inexistente" 8 $VPN up
-cfg $'BACKEND=scutil\nSCUTIL_SERVICE=VPN'
-reset_fake;                         expect "up servico FortiClient recusado" 3 $VPN up; not_called "nao tocou no FortiClient" "--nc start"
-cfg "$SC"
-reset_fake Connected;               expect "down"              0 $VPN down; called "down chamou stop" "scutil --nc stop Test VPN"
-reset_fake Disconnected;            expect "down ja desligado" 0 $VPN down; not_called "sem stop" "--nc stop"
-
-print "== ponto de extensao (backend de teste numa copia do script)"
-# Acrescenta um backend "demo" que so implementa o contrato com ficheiros.
+print "== backend de teste 'demo' (ponto de extensao + veiculo dos testes de nucleo)"
+# O unico backend real e o forticlient (so dry-run/socket). A logica de NUCLEO,
+# agnostica ao backend (estados, espera com timeout, verificacao de rota e DNS,
+# deteccao do FortiClient por um backend que nao e o dele), passa a ser exercitada
+# por um backend "demo" que implementa o contrato com ficheiros -- antes testada
+# via scutil. O demo le o estado de $FAKE_DIR/demo_state (consome uma linha por
+# leitura, como o scutil falso de outrora) e, no start, copia $FAKE_DIR/demo_onstart.
 X=$T/vpn-ext
 sed -e 's/^readonly BACKENDS=(\(.*\))$/readonly BACKENDS=(\1 demo)/' \
-    -e 's/^  SCUTIL_SERVICE        ""$/  SCUTIL_SERVICE        ""\
+    -e 's/^  DNS_TIMEOUT           "5"$/  DNS_TIMEOUT           "5"\
   DEMO_NAME             ""/' $VPN > $X
 python3 -I - "$X" <<'PYEOF'
 import sys
 p=sys.argv[1]; s=open(p).read()
-demo = """
+demo = r"""
 be_demo_validate()     { [[ -n "${CFG[DEMO_NAME]}" ]] || die $EX_CONFIG "DEMO_NAME obrigatorio" }
 be_demo_preflight()    { [[ -e $FAKE_DIR/demo_missing ]] && die $EX_BACKEND "demo inexistente"; return 0 }
-be_demo_state()        { cat $FAKE_DIR/demo_state 2>/dev/null || print Disconnected }
-be_demo_start()        { print Connected > $FAKE_DIR/demo_state; : > $FAKE_DIR/demo_pending }
+be_demo_state() {
+  local f=$FAKE_DIR/demo_state
+  [[ -e $f ]] || { print Disconnected; return }
+  head -n1 $f
+  (( $(wc -l < $f) > 1 )) && { tail -n +2 $f > $f.n; mv $f.n $f }
+}
+be_demo_start() {
+  if [[ -e $FAKE_DIR/demo_onstart ]]; then cp $FAKE_DIR/demo_onstart $FAKE_DIR/demo_state
+  else print Connected > $FAKE_DIR/demo_state; fi
+  : > $FAKE_DIR/demo_pending
+}
 be_demo_stop()         { print Disconnected > $FAKE_DIR/demo_state }
 be_demo_cancel()       { command rm -f $FAKE_DIR/demo_pending }
 be_demo_label()        { print -r -- "demo (${CFG[DEMO_NAME]})" }
@@ -207,24 +162,95 @@ open(p,'w').write(s)
 PYEOF
 chmod +x $X
 grep -q 'readonly BACKENDS=(.* demo)' $X && ok "copia com backend demo" || ko "sed do ponto de extensao"
+grep -qE '^  DEMO_NAME ' $X && ok "DEMO_NAME injetada no CFG da copia" || ko "DEMO_NAME nao injetada no CFG"
+
+DN=$'BACKEND=demo\nDEMO_NAME=x'
+
+# -- Contrato do backend: validate proprio, status, json extra, opcao invalida
 reset_fake
-cfg $'BACKEND=demo';                 expect "demo: validate proprio"   3 $X status; contains "msg demo" "DEMO_NAME obrigatorio"
-cfg $'BACKEND=demo\nDEMO_NAME=x\nCHECK_ROUTE=10.0.0.0/8'
-expect "demo: status desligado"      4 $X status;        contains "status_text" "demo:        extra"
+cfg $'BACKEND=demo';                 expect "demo: validate proprio" 3 $X status; contains "msg demo" "DEMO_NAME obrigatorio"
+cfg "$DN"$'\nCHECK_ROUTE=10.0.0.0/8'
+reset_fake;                          expect "demo: status desligado" 4 $X status;        contains "status_text" "demo:        extra"
 expect "demo: json extra"            4 $X status --json; contains "status_json" '"demo":true'
-fake route_iface utun2
-expect "demo: up"                    0 $X up;            contains "label" "demo (x)"
-[[ -e $FAKE_DIR/demo_pending ]] && ok "demo: start chamado" || ko "demo: start"
-expect "demo: down chama cancel e stop" 0 $X down
-[[ ! -e $FAKE_DIR/demo_pending ]] && ok "demo: cancel chamado" || ko "demo: cancel"
-fake demo_missing 1;                 expect "demo: preflight -> 8" 8 $X up
-expect "demo: help lista backends"   0 $X help;          contains "lista" "Backends: scutil, forticlient, demo"
-# Backend sem uma operacao obrigatoria e recusado.
-sed -i '' '/^be_demo_tunnel_iface/d' $X
+print -r -- "$OUT" | python3 -I -c 'import json,sys; d=json.load(sys.stdin); assert d["state"]=="Disconnected"' && ok "demo: json valido" || ko "demo: json valido" "$OUT"
+expect "demo: status opcao invalida" 2 $X status --xpto
+
+# -- Estados lidos do backend (sequencia consumida, como no scutil de outrora)
+cfg "$DN"
+reset_fake; fake demo_state Connecting;  expect "demo: status a ligar" 10 $X status -q
+reset_fake; fake demo_state Connected;   expect "demo: status ligado"  0 $X status -q
+
+# -- up + verificacao de rota: LAN (6), por utun (0), por ppp0 (6, tunel fica de pe)
+cfg "$DN"$'\nCHECK_ROUTE=10.20.0.0/16'
+reset_fake; fake demo_onstart $'Connecting\nConnecting\nConnected'
+expect "demo: up liga mas rota sai pela LAN" 6 $X up
+[[ -e $FAKE_DIR/demo_pending ]] && ok "demo: up chamou start" || ko "demo: up sem start"
+contains "demo: rota pela LAN detetada" "NAO sai pelo tunel"
+reset_fake; fake demo_onstart $'Connecting\nConnected'; fake route_iface utun4
+expect "demo: up liga com rota por utun" 0 $X up; contains "demo: label" "demo (x)"
+reset_fake; fake demo_onstart $'Connecting\nConnected'; fake route_iface ppp0
+expect "demo: B4 ppp0 nao conta" 6 $X up
+contains "demo: 6 diz que o tunel fica de pe" "LIGADO (o tunel fica de pe), mas a verificacao configurada"
+[[ "$(cat $FAKE_DIR/demo_state)" == Connected ]] && ok "demo: 6 o tunel fica ligado" || ko "demo: 6 estado" "$(cat $FAKE_DIR/demo_state)"
+
+# -- CHECK_ROUTE = rede local (so aviso) e vazio (nao verifica)
+cfg "$DN"$'\nCHECK_ROUTE=192.168.100.0/24'
+reset_fake; fake demo_onstart $'Connecting\nConnected'
+expect "demo: CHECK_ROUTE rede local -> 0" 0 $X up; contains "demo: colisao com a rede local" "e a rede local (en1), nao a da VPN"
+cfg "$DN"; reset_fake; fake demo_onstart $'Connecting\nConnected'
+expect "demo: CHECK_ROUTE vazio -> 0" 0 $X up; contains "demo: rota nao configurada" "verificacao nao configurada"
+not_called "demo: CHECK_ROUTE vazio nao consulta rotas" "route "
+
+# -- up: opcao de timeout invalida, timeout atingido, tentativa morre, nunca arranca
+cfg "$DN"$'\nCHECK_ROUTE=10.20.0.0/16'
+reset_fake; fake demo_onstart Connecting
+expect "demo: up -t invalido" 2 $X up --timeout abc
+expect "demo: up timeout" 5 $X up -t 2; contains "demo: mensagem timeout" "nao ligou em 2s"
+reset_fake; fake demo_onstart $'Connecting\nConnecting\nDisconnected'
+expect "demo: B2 tentativa morre -> 1" 1 $X up -t 30; contains "demo: mensagem falhou" "falhou"
+reset_fake; fake demo_onstart Disconnected
+expect "demo: B2 nunca arranca -> 1" 1 $X up -t 3
+
+# -- DNS: resolve, nao resolve, timeout (estado ja Connected)
+cfg "$DN"$'\nCHECK_ROUTE=\nDNS_TEST_NAME=intra.example'
+reset_fake; fake demo_state Connected; fake dns 10.0.0.53; expect "demo: dns resolve" 0 $X up
+reset_fake; fake demo_state Connected;                     expect "demo: dns nao resolve" 6 $X up
+cfg "$DN"$'\nCHECK_ROUTE=\nDNS_TEST_NAME=intra.example\nDNS_TIMEOUT=1'
+reset_fake; fake demo_state Connected; fake dns 10.0.0.53; fake dns_sleep 3
+expect "demo: dns lento -> timeout" 6 $X up; contains "demo: mensagem dns timeout" "timeout a resolver"
+
+# -- Deteccao do FortiClient por um backend que NAO e o dele: recusa 'up' e avisa (dois tuneis)
+cfg "$DN"
+reset_fake Disconnected Connected; expect "demo: up recusado c/ servico FortiClient" 7 $X up
+[[ ! -e $FAKE_DIR/demo_pending ]] && ok "demo: nao arrancou com FortiClient ativo" || ko "demo: arrancou com FortiClient ativo"
+reset_fake; print "501 /Library/Application Support/Fortinet/FortiClient/bin/iked" > $FAKE_DIR/procs
+expect "demo: up recusado c/ iked" 7 $X up
+reset_fake Connected Connected; fake demo_state Connected; fake ifconfig_extra $'utun9: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1400\n\tinet 10.0.3.4 --> 10.0.3.4 netmask 0xffffffff'
+expect "demo: status avisa dois tuneis" 0 $X status; contains "demo: aviso de dois tuneis" "dois tuneis"
+reset_fake; fake ifconfig_extra $'utun9: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1400\n\tinet 10.0.3.4 --> 10.0.3.4 netmask 0xffffffff'
+expect "demo: status avisa utun 10.0" 4 $X status; contains "demo: FortiClient ativo" "tunel ATIVO"
+
+# -- down: liga->stop->desligado; ja desligado nao faz nada; cancel desfaz pendentes
+cfg "$DN"
+reset_fake; fake demo_state Connected; expect "demo: down" 0 $X down
+[[ "$(cat $FAKE_DIR/demo_state)" == Disconnected ]] && ok "demo: down chamou stop" || ko "demo: down sem stop" "$(cat $FAKE_DIR/demo_state)"
+reset_fake; fake demo_onstart $'Connecting\nConnected'; fake route_iface utun2
+$X up >/dev/null 2>&1; [[ -e $FAKE_DIR/demo_pending ]] && ok "demo: start deixou pendente" || ko "demo: start sem pendente"
+$X down >/dev/null 2>&1
+[[ ! -e $FAKE_DIR/demo_pending ]] && ok "demo: down chamou cancel" || ko "demo: down sem cancel"
+reset_fake; expect "demo: down ja desligado" 0 $X down
+
+# -- preflight indisponivel -> 8; backend incompleto -> 3; help lista backends
+cfg "$DN"; fake demo_missing 1; expect "demo: preflight -> 8" 8 $X up
 command rm -f $FAKE_DIR/demo_missing
-expect "demo: backend incompleto -> 3" 3 $X status;      contains "msg incompleto" "falta be_demo_tunnel_iface"
-cfg "$SC"; reset_fake
-expect "scutil continua a funcionar na copia" 4 $X status
+expect "demo: help lista backends" 0 $X help; contains "demo: lista backends" "Backends: forticlient, demo"
+cfg "$DN"; expect "demo: backend sem fcprofile -> 2" 2 $X fcprofile
+sed -i '' '/^be_demo_tunnel_iface/d' $X
+expect "demo: backend incompleto -> 3" 3 $X status; contains "demo: msg incompleto" "falta be_demo_tunnel_iface"
+
+# -- o forticlient continua a funcionar na copia
+cfg "$FC0"; reset_fake
+expect "forticlient continua a funcionar na copia" 4 $X status
 
 print "== backend forticlient (modo simulado)"
 # Socket armadilha: se o vpn abrisse o socket de controlo, a ligacao ficava
@@ -360,7 +386,7 @@ contains "struct ipsec_conn_config" "struct ipsec_conn_config (0x72ac bytes)"
 not_contains "nada de NSKeyedArchiver" "bplist00"
 not_contains "utilizador redigido no ecra" "utilizador.teste"
 ! grep -q "utilizador.teste" $VPN_CLI_LOG && ok "utilizador fora do log" || ko "utilizador no log"
-not_called "up simulado nao chamou scutil start" "--nc start"
+not_called "up simulado nao mexe na rede (sem --nc start)" "--nc start"
 expect "down simulado -> 11"        11 $VPN down
 contains "disconnect: msgtype 5"    "msgtype:    5 (disconnect)"
 contains "disconnect: so o server (sec. 12.3)" '"fields":{"server":"vpn.example.com"}'
@@ -574,8 +600,8 @@ expect "D6: utun fora da faixa -> desligado" 4 $VPN status -q
 cfg "$FC"$'\nFORTICLIENT_TUNNEL_NET=10.99.0.0/16'
 expect "D6: faixa configurada -> ligado" 0 $VPN status -q
 cfg "$FC"$'\nFORTICLIENT_TUNNEL_NET=10.99.0.0'; expect "D6: faixa invalida -> 3" 3 $VPN status
-cfg "$SC"; reset_fake Connected; fake ifconfig_extra "$UTUN218"
-expect "scutil + tunel FortiClient: continua a avisar" 0 $VPN status; contains "aviso de dois tuneis (scutil)" "dois tuneis"
+# (o aviso de "dois tuneis" quando o backend nao e o dono do tunel FortiClient
+#  e testado na seccao do backend 'demo', ja que o forticlient e dono do seu tunel.)
 cfg "$FC"; reset_fake
 
 print "== D8: FORTICLIENT_P12PATH sem path traversal"
@@ -609,7 +635,8 @@ not_contains "sem preshared_key"    "preshared_key"
 not_contains "sem password"         "<key>password</key>"
 expect "fcprofile apply recusado"     9 $VPN fcprofile apply
 expect "fcprofile subcomando invalido" 2 $VPN fcprofile xpto
-cfg "$SC"; expect "scutil nao tem fcprofile" 2 $VPN fcprofile
+# (um backend que nao e o forticlient nao tem o subcomando fcprofile: testado
+#  na seccao do backend 'demo'.)
 
 print "== guarda de tamanho: nunca um pacote curto (sec. 11.5)"
 # Copias do vpn em $T/root/bin (o libexec real por link). mkcopy <nome> <python: s = ...>
@@ -1890,12 +1917,11 @@ expect "create backend invalido -> 2" 2 $VPN profile create z --backend wireguar
 OUT=$($VPN profile list 2>&1)
 [[ "$OUT" == *"* work"* && "$OUT" == *"casa"* && "$OUT" == *gw1.example.com* ]] && ok "list mostra perfis e marca o ativo" || ko "list incompleto" "$OUT"
 
-# Paridade: o perfil forticlient expoe 100% das chaves de config.example (menos as do scutil).
+# Paridade: o perfil forticlient expoe 100% das chaves de config.example.
 exkeys=("${(@f)$(grep -oE '^[A-Z_][A-Z0-9_]*' $here/../config.example | sort -u)}")
 $VPN profile create fort >/dev/null 2>&1
 pmiss=()
 for k in $exkeys; do
-  [[ "$k" == SCUTIL_* ]] && continue
   grep -qE "^$k=" $PH/profiles/fort || pmiss+=("$k")
 done
 (( ${#pmiss} == 0 )) && ok "paridade: perfil forticlient expoe todas as chaves de config.example" || ko "faltam chaves no perfil" "${pmiss[*]}"
@@ -1943,7 +1969,7 @@ cur=$($VPN profile current 2>&1); [[ "$cur" == *"nenhum perfil"* ]] && ok "ativo
 
 # Compatibilidade: config unico legado continua a funcionar e migra para 'default'.
 PH2=$T/phome2; export VPN_CLI_HOME=$PH2; mkdir -p $PH2
-print -r -- $'BACKEND=scutil\nSCUTIL_SERVICE=Legado' > $PH2/config; chmod 600 $PH2/config
+print -r -- $'BACKEND=forticlient\nFORTICLIENT_VPNNAME=legado\nFORTICLIENT_SERVER=gw.legado.example\nFORTICLIENT_PSK_FROM_KEYCHAIN=no\nFORTICLIENT_PASS_FROM_KEYCHAIN=no' > $PH2/config; chmod 600 $PH2/config
 expect "legado: config le o ficheiro unico -> 0" 0 $VPN config; contains "legado aponta ao config antigo" "$PH2/config"
 OUT=$($VPN profile list 2>&1); [[ "$OUT" == *"config legado"* ]] && ok "list deteta o config legado" || ko "list sem legado" "$OUT"
 expect "migrate -> 0" 0 $VPN profile migrate

@@ -1,13 +1,14 @@
 # vpn-cli
 
-Comando `vpn` (zsh, macOS) para ligar, desligar e consultar uma VPN por linha
-de comando. O núcleo (configuração, espera com timeout, verificação de rota e
-DNS, deteção do FortiClient, códigos de saída, log) é independente do motor
-que monta o túnel; o motor é um **backend**.
+Comando `vpn` (zsh, macOS) para ligar, desligar e consultar a VPN por linha
+de comando. Desde a **0.17.0 o `vpn` é dedicado ao FortiClient**: o backend
+`scutil` (IKEv2 nativo do macOS) foi removido. O núcleo (configuração, espera
+com timeout, verificação de rota e DNS, deteção do FortiClient, códigos de
+saída, log) é independente do motor que monta o túnel; o motor é um
+**backend**, e a arquitetura de backends mantém-se para evolução futura.
 
 | Backend  | Protocolo                                      | Como liga                                 |
 |----------|------------------------------------------------|-------------------------------------------|
-| `scutil` | IKEv2 nativo do macOS (perfil `.mobileconfig`) | `scutil --nc start/stop/status <serviço>` |
 | `forticlient` | Perfil do FortiClient, pelo socket de controlo dele | Simulado por omissão; **envio real desde a 0.9.0** (`FORTICLIENT_MODE=real`); 1.ª tentativa supervisionada feita (aceite, túnel não subiu, §16); a 0.10.0 lê o resultado da negociação; 2ª tentativa: grupo DH da fase 1 errado (5 em vez de 20), corrigido na 0.11.0 (§20.4a); 3ª tentativa: IKE_SA_INIT ok, faltava a PSK, lida do Keychain desde a 0.12.0; 4ª: IKE_AUTH ok, EAP-MSCHAPv2 com erro 691 (password marcador), password do Keychain desde a 0.13.0; SSO/SAML pelo browser do sistema desde a 0.14.0 (`FORTICLIENT_AUTH=saml`; UID sempre presente desde a 0.14.1; redirect `?tokenid=&username=` desde a 0.14.2; user do EAP = `fctUID` da máquina desde a 0.14.5, §35) |
 
 Estado do projeto (14/12/2026): o app é próprio, sem pedidos ao administrador
@@ -48,16 +49,6 @@ ativo fica em `~/.config/vpn-cli/active`. Quem já tinha o ficheiro único
 `~/.config/vpn-cli/config` (anterior à 0.16.0) **continua a funcionar** sem mudar
 nada; para passar a perfis, corra `vpn profile migrate` (converte-o no perfil
 `default`). O molde `config.example` serve de referência das chaves.
-
-### Backend `scutil` (IKEv2 nativo)
-
-1. Instalar o perfil `.mobileconfig` IKEv2 (Definições do Sistema › Geral ›
-   Gestão de dispositivos). O certificado de cliente fica no Keychain.
-2. `scutil --nc list` e copiar o nome exato do serviço para `SCUTIL_SERVICE`.
-
-Serviços do FortiClient (`com.fortinet.*`, por ex. o serviço "VPN" que ele
-regista) são recusados em `up`, `down` e `status`: este backend não controla o
-FortiClient.
 
 ### Backend `forticlient`
 
@@ -316,7 +307,7 @@ sobre o **perfil ativo**, ou sobre o que se indicar com `-p <nome>`.
 
 ```sh
 vpn profile list                     # lista os perfis (* marca o ativo)
-vpn profile create <nome> [--backend scutil|forticlient] [--use] [CHAVE=valor ...]
+vpn profile create <nome> [--backend forticlient] [--use] [CHAVE=valor ...]
 vpn profile edit <nome> [CHAVE=valor ...]   # sem chaves abre o $EDITOR
 vpn profile use <nome>               # define o perfil ativo
 vpn profile show [<nome>]            # configuração efetiva (o utilizador aparece redigido)
@@ -354,7 +345,7 @@ vpn profile migrate                  # converte o config único legado no perfil
    1) se a tentativa voltar a `Disconnected`, ou se não começar a ligar em 10 s.
 3. **Rota (opcional):** só se `CHECK_ROUTE` estiver definido; vazio por omissão
    (0.14.6). `route -n get <ROUTE_PROBE_IP>` tem de sair pela interface do túnel
-   do backend (`utun*`/`ipsec*` no `scutil`); senão, código 6. `ROUTE_PROBE_IP`
+   do backend (`utun*`/`ipsec*`); senão, código 6. `ROUTE_PROBE_IP`
    por omissão é o primeiro endereço da rede de `CHECK_ROUTE` (em `/31` e `/32`, o
    próprio endereço). Se `CHECK_ROUTE` for a faixa da rede local, o teste não diz
    nada sobre a VPN: o `up` avisa e não falha.
@@ -412,7 +403,7 @@ critério mais estrito da secção dele (só a faixa `FORTICLIENT_TUNNEL_NET`).
 | 5  | Timeout à espera de `Connected`/`Disconnected` |
 | 6  | **Ligado, e o túnel fica de pé**, mas uma verificação que configurou (`CHECK_ROUTE` ou `DNS_TEST_NAME`) falhou. Para desligar: `vpn down` |
 | 7  | Conflito: túnel do FortiClient ativo, ou outro `vpn up` a decorrer; `up` recusado |
-| 8  | Backend indisponível: serviço scutil inexistente, `scutil` a falhar, FortiClient não instalado, `swiftc` em falta ou a falhar, cache do auxiliar insegura; `forticlient` real: socket inexistente ou ninguém a escutar |
+| 8  | Backend indisponível: FortiClient não instalado, `swiftc` em falta ou a falhar, cache do auxiliar insegura; `forticlient` real: socket inexistente ou ninguém a escutar |
 | 9  | Sem permissão ou não autorizado: `vpn fcprofile apply`; `forticlient` real: socket do caminho por omissão que não é do root, ou sem permissão para o abrir |
 | 10 | `status`: a ligar ou a desligar |
 | 11 | Modo simulado: a mensagem foi mostrada e nada foi enviado (`up`/`down` do backend `forticlient`) |
@@ -807,4 +798,3 @@ passa a aceitar várias respostas no mesmo socket (`reply=hex1,hex2`,
    rm ~/.local/bin/vpn
    rm -rf ~/.config/vpn-cli ~/Library/Logs/vpn-cli.log
    ```
-   Backend scutil: remover o perfil IKEv2 em Definições do Sistema › Geral › Gestão de dispositivos.
