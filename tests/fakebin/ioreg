@@ -1,0 +1,9 @@
+#!/bin/zsh
+# UUID ficticio: os testes nunca leem o identificador real da maquina.
+d=${FAKE_DIR:?}
+[[ -e $d/ioreg ]] && { cat $d/ioreg; exit 0 }
+print '+-o J000AP  <class IOPlatformExpertDevice>
+    {
+      "IOPlatformUUID" = "0000aaaa-1111-2222-bbbb-44444444cccc"
+      "IOPlatformSerialNumber" = "TESTE"
+    }'

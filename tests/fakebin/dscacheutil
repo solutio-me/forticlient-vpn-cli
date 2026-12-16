@@ -1,0 +1,5 @@
+#!/bin/zsh
+d=${FAKE_DIR:?}
+[[ -e $d/dns_sleep ]] && sleep $(cat $d/dns_sleep)
+[[ -s $d/dns ]] && print "name: x\nip_address: $(cat $d/dns)"
+exit 0

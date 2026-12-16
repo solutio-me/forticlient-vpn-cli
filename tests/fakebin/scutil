@@ -1,0 +1,22 @@
+#!/bin/zsh
+# scutil falso: nunca toca em servicos reais. Estado em $FAKE_DIR:
+#   state   linhas; cada `status` mostra a 1.a e consome-a se houver mais
+#   onstart conteudo copiado para state em `start` (omissao: Connecting)
+#   onstop  idem em `stop` (omissao: Disconnecting + Disconnected)
+#   forti   estado do servico do FortiClient na lista
+d=${FAKE_DIR:?}
+print -r -- "scutil $*" >> $d/calls
+[[ -e $d/scutil_fail ]] && exit 1
+[[ "$1" == --nc ]] || exit 1
+case "$2" in
+  list)
+    print "Available network connection services in the current set (*=enabled):"
+    print "* ($(cat $d/forti 2>/dev/null || print Disconnected))   AAAA VPN (com.fortinet.forticlient.macos.vpn) \"VPN\"   [VPN:com.fortinet.forticlient.macos.vpn]"
+    print "* ($(head -n1 $d/state))   BBBB IPSec \"Test VPN\"   [IPSec]" ;;
+  status)
+    [[ "$3" == "Test VPN" ]] || { print "No service"; exit 1 }
+    head -n1 $d/state
+    (( $(wc -l < $d/state) > 1 )) && { tail -n +2 $d/state > $d/state.n; mv $d/state.n $d/state } ;;
+  start) if [[ -e $d/onstart ]]; then cp $d/onstart $d/state; else print Connecting > $d/state; fi ;;
+  stop)  if [[ -e $d/onstop ]]; then cp $d/onstop $d/state; else printf 'Disconnecting\nDisconnected\n' > $d/state; fi ;;
+esac

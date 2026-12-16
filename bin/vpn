@@ -1,0 +1,1989 @@
+#!/bin/zsh
+# vpn: liga, desliga e consulta a VPN por comando (macOS).
+#
+# Backends (escolhidos no ficheiro de configuracao, ver README.md):
+#   scutil       servico VPN nativo do macOS (IKEv2), via `scutil --nc`
+#   forticlient  perfil do FortiClient, via o socket de controlo dele
+#                (SO SIMULADO nesta versao: monta e mostra as mensagens)
+# Para acrescentar um backend, ver "Contrato dos backends" abaixo e o README.
+#
+# Nenhum segredo e lido nem guardado aqui: credenciais ficam no Keychain.
+
+emulate -L zsh
+setopt no_unset pipe_fail extended_glob
+umask 077
+zmodload zsh/system      # zsystem flock: um so `up` de cada vez
+zmodload zsh/datetime    # EPOCHREALTIME, para o request_id
+
+readonly VPN_CLI_VERSION="0.16.1"
+
+# --- Codigos de saida (documentados no README) -----------------------------
+readonly EX_OK=0            # sucesso / ligado (status)
+readonly EX_ERROR=1         # erro do backend (pedido recusado, tentativa falhou)
+readonly EX_USAGE=2         # uso invalido da linha de comandos
+readonly EX_CONFIG=3        # configuracao em falta ou invalida
+readonly EX_DOWN=4          # status: desligado
+readonly EX_TIMEOUT=5       # estado esperado nao atingido dentro do timeout
+readonly EX_CHECK=6         # ligado e mantido, mas uma verificacao configurada (rota/DNS) falhou
+readonly EX_CONFLICT=7      # tunel do FortiClient ativo: nao se liga um segundo
+readonly EX_BACKEND=8       # backend indisponivel (servico ou componente inexistente)
+readonly EX_PERM=9          # sem permissao (reservado a backends com privilegios)
+readonly EX_TRANSIENT=10    # status: a ligar ou a desligar
+readonly EX_DRYRUN=11       # modo simulado: mensagem mostrada, nada enviado
+
+# Tempo para o backend sair de "Disconnected" depois do pedido de ligacao.
+readonly START_GRACE=10
+
+# --- Ambiente (substituivel para testes) -----------------------------------
+# Raiz da configuracao (0.16.0): perfis nomeados ficam em $VPN_CLI_HOME/profiles/<nome>,
+# o ponteiro do perfil ativo em $VPN_CLI_HOME/active e o config unico legado (anterior
+# a 0.16.0) em $VPN_CLI_HOME/config. VPN_CLI_HOME e substituivel para testes.
+VPN_CLI_HOME="${VPN_CLI_HOME:-$HOME/.config/vpn-cli}"
+readonly PROFILE_DIR="$VPN_CLI_HOME/profiles"
+readonly ACTIVE_FILE="$VPN_CLI_HOME/active"
+readonly LEGACY_CONFIG="$VPN_CLI_HOME/config"
+# CONFIG_FILE: resolvido em resolve_config_file() a partir de VPN_CLI_CONFIG (ficheiro
+# exato, maxima prioridade), -p/--profile, perfil ativo ou config legado. VPN_CLI_CONFIG
+# continua a forcar um ficheiro exato (compatibilidade e testes), ignorando os perfis.
+CONFIG_FILE="${VPN_CLI_CONFIG:-}"
+SELECTED_PROFILE=""        # definido por -p/--profile; so resolve_config_file o le
+PROFILE_NAME=""            # nome do perfil em uso (vazio = config legado/exato); isola o Keychain (#12)
+LOG_FILE="${VPN_CLI_LOG:-$HOME/Library/Logs/vpn-cli.log}"
+SCUTIL_BIN="${VPN_CLI_SCUTIL:-/usr/sbin/scutil}"
+VPN_CLI_ROOT="${0:A:h:h}"
+CACHE_DIR="${VPN_CLI_CACHE:-$HOME/Library/Caches/vpn-cli}"
+
+# --- Valores por omissao da configuracao -----------------------------------
+# Chaves comuns + chaves de cada backend (prefixo = nome do backend em maiusculas).
+typeset -A CFG
+CFG=(
+  BACKEND               ""
+  CONNECT_TIMEOUT       "60"
+  DISCONNECT_TIMEOUT    "20"
+  CHECK_ROUTE           ""
+  ROUTE_PROBE_IP        ""
+  DNS_TEST_NAME         ""
+  DNS_TIMEOUT           "5"
+  SCUTIL_SERVICE        ""
+  FORTICLIENT_MODE          "dry-run"
+  FORTICLIENT_VPNNAME       ""
+  FORTICLIENT_SERVER        ""
+  FORTICLIENT_USER          ""
+  FORTICLIENT_P12PATH       ""
+  FORTICLIENT_SAML          "yes"
+  FORTICLIENT_SAML_PORT     "4433"
+  FORTICLIENT_EXTERNAL_BROWSER "no"
+  FORTICLIENT_AUTH          "password"
+  FORTICLIENT_SAML_REDIRECT_PORT "0"
+  FORTICLIENT_SAML_TIMEOUT  "180"
+  FORTICLIENT_SAML_HTTP_TIMEOUT "15"
+  FORTICLIENT_SAML_BACKGROUND "yes"
+  FORTICLIENT_FCTUID        ""
+  FORTICLIENT_SAML_CA_FILE  ""
+  FORTICLIENT_XAUTH         "yes"
+  FORTICLIENT_REPLY_TIMEOUT "5"
+  FORTICLIENT_PSK_FROM_KEYCHAIN "yes"
+  FORTICLIENT_PSK_SERVICE   "vpn-cli-forticlient-psk"
+  FORTICLIENT_PSK_ACCOUNT   ""
+  FORTICLIENT_PSK_KEYCHAIN  ""
+  FORTICLIENT_PASS_FROM_KEYCHAIN "yes"
+  FORTICLIENT_PASS_SERVICE  "vpn-cli-forticlient-password"
+  FORTICLIENT_PASS_ACCOUNT  ""
+  FORTICLIENT_PASS_KEYCHAIN ""
+  FORTICLIENT_TUNNEL_NET    "10.0.0.0/16"
+)
+readonly ALLOWED_KEYS=(${(k)CFG})
+# Chaves sensiveis (nao sao segredos, mas nunca aparecem em claro em nenhuma
+# saida nem no log): o nome de utilizador da rede (decisao do CEO, D4).
+# 0.14.5: FORTICLIENT_FCTUID (a identidade EAP em SSO, um id da maquina) idem.
+readonly SENSITIVE_KEYS=(FORTICLIENT_USER FORTICLIENT_FCTUID)
+# Chaves retiradas: aceites no config mas ignoradas, com aviso no up (0.14.5).
+readonly DEPRECATED_KEYS=(FORTICLIENT_SAML_UID)
+typeset -ga CFG_DEPRECATED=()
+# Referencias ao Keychain (0.12.0): o nome tem "PSK"/"KEYCHAIN", mas o valor e
+# so yes/no, um nome de servico/conta ou o caminho de um keychain.
+readonly CFG_KEYCHAIN_REF_KEYS=(FORTICLIENT_PSK_FROM_KEYCHAIN FORTICLIENT_PSK_SERVICE FORTICLIENT_PSK_ACCOUNT FORTICLIENT_PSK_KEYCHAIN
+  FORTICLIENT_PASS_FROM_KEYCHAIN FORTICLIENT_PASS_SERVICE FORTICLIENT_PASS_ACCOUNT FORTICLIENT_PASS_KEYCHAIN)
+
+# =============================================================================
+# Contrato dos backends
+# -----------------------------------------------------------------------------
+# Um backend <nome> e um conjunto de funcoes be_<nome>_<operacao>, o nome em
+# BACKENDS e as chaves proprias (<NOME>_*) em CFG. Obrigatorias:
+#   be_<nome>_validate         valida as chaves proprias em CFG (die $EX_CONFIG)
+#   be_<nome>_preflight <op>   op = up|down|status; confirma que o backend
+#                              existe e pode ser usado (die $EX_BACKEND/$EX_CONFIG/$EX_PERM)
+#   be_<nome>_state            imprime Connected|Connecting|Disconnecting|Disconnected;
+#                              SO LEITURA, sem efeitos laterais
+#   be_<nome>_start            pede a ligacao e regressa logo (nao espera)
+#   be_<nome>_stop             pede o desligamento e regressa logo
+#   be_<nome>_label            descricao curta para mensagens
+#   be_<nome>_tunnel_iface     padrao zsh das interfaces do tunel, ex. '(utun|ipsec)<->'
+# Opcionais:
+#   be_<nome>_cancel           desfaz pedidos pendentes; chamada por `down` antes de
+#                              ler o estado e por `up` quando a tentativa falha
+#   be_<nome>_status_json      campos extra para `status --json` (texto ',"k":v')
+#   be_<nome>_status_text      linhas extra para `status`
+#   be_<nome>_dry_run          devolve 0 se o backend esta em modo simulado: `up`/`down`
+#                              chamam start/stop uma vez (que so mostram o que fariam)
+#                              e saem com $EX_DRYRUN, sem esperar nem verificar
+#   be_<nome>_cmd_<sub> [args] subcomando proprio: `vpn <sub> ...` (ex. `vpn fcprofile`)
+#   be_<nome>_owns_forticlient devolve 0 se o backend controla o proprio tunel do
+#                              FortiClient: `status` nao avisa de "dois tuneis"
+#                              quando o tunel detetado e o deste backend
+#   be_<nome>_tunnel_detail    (com owns_forticlient) descricao do tunel proprio, ex.
+#                              "interface utun9 10.5.0.3": com o estado Connected,
+#                              `status` da o FortiClient como ativo mesmo fora da
+#                              deteccao generica (R4)
+#   be_<nome>_start_grace      segundos que `up` espera por um estado diferente de
+#                              Disconnected antes de desistir (omissao START_GRACE);
+#                              0 = sem graca, so o timeout conta
+# O nucleo trata de: config, espera com timeout, deteccao do FortiClient,
+# verificacao de rota e DNS, codigos de saida e log.
+# =============================================================================
+readonly BACKENDS=(scutil forticlient)
+readonly BE_REQUIRED=(validate preflight state start stop label tunnel_iface)
+
+be() {   # be <operacao> [args...]: chama a operacao do backend configurado
+  local fn="be_${CFG[BACKEND]}_$1"; shift
+  (( $+functions[$fn] )) || return 0      # operacao opcional nao implementada
+  "$fn" "$@"
+}
+be_has() { (( $+functions[be_${CFG[BACKEND]}_$1] )) }
+
+# --- Backend: scutil ---------------------------------------------------------
+be_scutil_validate() {
+  [[ -n "${CFG[SCUTIL_SERVICE]}" ]] || die $EX_CONFIG "SCUTIL_SERVICE e obrigatorio com BACKEND=scutil"
+  [[ "${CFG[SCUTIL_SERVICE]}" != *[$'\n\r\t"']* ]] || die $EX_CONFIG "SCUTIL_SERVICE contem caracteres invalidos"
+}
+
+be_scutil_preflight() {
+  local svc="${CFG[SCUTIL_SERVICE]}" list
+  list=$("$SCUTIL_BIN" --nc list 2>/dev/null) || die $EX_BACKEND "scutil --nc list falhou ($SCUTIL_BIN)"
+  local entry=$(print -r -- "$list" | grep -F -- "\"$svc\"")
+  [[ -n "$entry" ]] || die $EX_BACKEND "servico VPN '$svc' nao existe (ver: scutil --nc list)"
+  if [[ "$entry" == *com.fortinet.* ]]; then
+    die $EX_CONFIG "o servico '$svc' pertence ao FortiClient; este comando nao controla o FortiClient (use o app)"
+  fi
+}
+
+be_scutil_state() {
+  local s
+  s=$("$SCUTIL_BIN" --nc status "${CFG[SCUTIL_SERVICE]}" 2>/dev/null | head -n 1)
+  case "$s" in
+    Connected|Connecting|Disconnecting|Disconnected) print -r -- "$s" ;;
+    *) print -r -- "Disconnected" ;;
+  esac
+}
+
+be_scutil_start()        { "$SCUTIL_BIN" --nc start "${CFG[SCUTIL_SERVICE]}" >/dev/null 2>&1 }
+be_scutil_stop()         { "$SCUTIL_BIN" --nc stop  "${CFG[SCUTIL_SERVICE]}" >/dev/null 2>&1 }
+be_scutil_label()        { print -r -- "scutil (servico \"${CFG[SCUTIL_SERVICE]}\")" }
+be_scutil_tunnel_iface() { print -r -- '(utun|ipsec)<->' }
+
+# --- Backend: forticlient (SO SIMULADO) ---------------------------------------
+# Controla um perfil do FortiClient pelo socket de controlo que o FortiTray usa
+# (/var/run/fctvpnctrl.sock, 666, sem root). Protocolo mapeado por RE estatica
+# em docs/re-fctctld.md (sec. 10 e 11): socket UNIX cru, cabecalho de 20 bytes
+# (comprimento total, kind, msgtype, request_id) + a struct C ipsec_conn_config
+# completa (0x72ac bytes, zero-preenchida), que o fctctld copia com um memcpy de
+# comprimento fixo. Montada por libexec/fct-msg.swift. O protocolo NAO tem
+# mensagem de estado (sec. 10.1): o estado e sempre lido localmente.
+#
+# O DISCONNECT (sec. 12.3) so leva o cabecalho + 'server' (char[128]): 0x94 bytes.
+#
+# SEGURANCA (sec. 11.5, 12.3): o fctctld (root) nao valida o tamanho recebido; um
+# CONNECT com menos de 0x72c0 bytes ou um DISCONNECT com menos de 0x94 fa-lo-ia
+# ler fora do buffer. fct_assert_sendable so deixa passar o tamanho EXATO de cada
+# mensagem (e o msgtype certo no offset 8), antes de a mostrar e no ponto de envio.
+#
+# Modos (FORTICLIENT_MODE):
+#   dry-run (omissao) mostra os bytes que enviaria e sai com $EX_DRYRUN. NADA abre
+#           o socket.
+#   real    envia (autorizado pelo CEO na 0.9.0): fct_send_real repete a guarda,
+#           confirma o socket (no caminho por omissao: socket do root) e passa o
+#           pacote, por stdin, ao `fct-msg send` (AF_UNIX SOCK_STREAM cru, sec.
+#           9.0), que le e devolve a resposta. O estado continua a ser lido
+#           localmente (wait_for_connect / wait_for_disconnect).
+
+readonly FCT_SOCKET="${VPN_CLI_FCT_SOCKET:-/var/run/fctvpnctrl.sock}"   # usado SO por fct_send_real
+readonly FCT_HOME="${VPN_CLI_FCT_HOME:-/Library/Application Support/Fortinet/FortiClient}"
+readonly FCT_KIND_GMSG=0             # offset 4: canal gmsg/ipsec_control (sec. 10.3)
+readonly FCT_MSGTYPE_CONNECT=1       # offset 8: handle_ipsec_connect (sec. 10.1)
+readonly FCT_MSGTYPE_DISCONNECT=5    # offset 8: handle_ipsec_disconnect (sec. 10.1)
+readonly FCT_PACKET_SIZE=$(( 0x14 + 0x72ac ))   # 29376: CONNECT = cabecalho + ipsec_conn_config (sec. 11.3)
+readonly FCT_DISCONNECT_SIZE=$(( 0x14 + 128 ))  # 148: DISCONNECT = cabecalho + server (sec. 12.3)
+# Opcao A do xauth (sec. 12.2): o fctctld exige user e password nao vazios antes
+# de ligar; num perfil SAML a password e so este marcador, nunca um segredo.
+readonly FCT_XAUTH_PLACEHOLDER="x"
+readonly FCT_REDACTED="<REDIGIDO>"
+# PSK (0.12.0): lida do Keychain do macOS SO no modo real, no momento do up, pelo
+# /usr/bin/security (o valor sai no stdout dele para uma variavel; nunca no argv).
+readonly FCT_SECURITY_BIN=/usr/bin/security
+readonly FCT_PSK_MAX=80            # preshared_key e char[81] (sec. 11.2)
+readonly FCT_PASS_MAX=128          # password e char[129] (sec. 11.2); EAP-MSCHAPv2 (0.13.0)
+# 0.12.1/0.13.0: os segredos lidos do Keychain (PSK e password do utilizador)
+# ficam AQUI ate ao fim do envio e do mapeamento da resposta, so para os redigir:
+# fct_redact e log/info/warn/die trocam-nos por <REDIGIDO> (sem distinguir
+# maiusculas, sem (b): sec. 24.2), caso o fctctld/iked os ecoe numa razao
+# (p1down/racoon_error) ou noutro texto. Vazia fora do modo real.
+typeset -ga FCT_SECRETS=()
+
+be_forticlient_validate() {
+  case "${CFG[FORTICLIENT_MODE]}" in dry-run|real) ;; *)
+    die $EX_CONFIG "FORTICLIENT_MODE invalido (dry-run ou real)" ;;
+  esac
+  [[ "${CFG[FORTICLIENT_VPNNAME]}" == [A-Za-z0-9._-]## ]] \
+    || die $EX_CONFIG "FORTICLIENT_VPNNAME obrigatorio (letras, digitos e . _ -)"
+  (( ${#CFG[FORTICLIENT_VPNNAME]} <= 64 )) || die $EX_CONFIG "FORTICLIENT_VPNNAME longo demais (maximo 64 caracteres)"
+  [[ "${CFG[FORTICLIENT_SERVER]}" == [A-Za-z0-9]([A-Za-z0-9.-]#[A-Za-z0-9])#(:<1-65535>|) ]] \
+    || die $EX_CONFIG "FORTICLIENT_SERVER obrigatorio (host ou host:porta)"
+  (( ${#${CFG[FORTICLIENT_SERVER]%%:*}} <= 127 )) || die $EX_CONFIG "FORTICLIENT_SERVER longo demais (maximo 127 caracteres)"
+  [[ -z "${CFG[FORTICLIENT_USER]}" || ( "${CFG[FORTICLIENT_USER]}" == [A-Za-z0-9._@+-]## && ${#CFG[FORTICLIENT_USER]} -le 64 ) ]] \
+    || die $EX_CONFIG "FORTICLIENT_USER invalido (letras, digitos e . _ @ + -, maximo 64)"
+  local p12="${CFG[FORTICLIENT_P12PATH]}"
+  [[ -z "$p12" || "$p12" == /[A-Za-z0-9._/-]## ]] \
+    || die $EX_CONFIG "FORTICLIENT_P12PATH tem de ser um caminho absoluto (letras, digitos e . _ - /)"
+  # D8: sem componentes "." ou ".." nem "//": o caminho e o que se le, sem desvios.
+  if [[ -n "$p12" && ( "$p12/" == */../* || "$p12/" == */./* || "$p12" == *//* || "$p12" == */ ) ]]; then
+    die $EX_CONFIG "FORTICLIENT_P12PATH nao pode ter componentes '.' ou '..', '//' nem terminar em '/'"
+  fi
+  [[ "${CFG[FORTICLIENT_TUNNEL_NET]}" == <0-255>.<0-255>.<0-255>.<0-255>/<8-32> ]] \
+    || die $EX_CONFIG "FORTICLIENT_TUNNEL_NET invalido (esperado a.b.c.d/nn, nn entre 8 e 32)"
+  local k
+  for k in FORTICLIENT_SAML FORTICLIENT_SAML_BACKGROUND FORTICLIENT_EXTERNAL_BROWSER FORTICLIENT_XAUTH FORTICLIENT_PSK_FROM_KEYCHAIN FORTICLIENT_PASS_FROM_KEYCHAIN; do
+    case "${CFG[$k]}" in yes|no) ;; *) die $EX_CONFIG "$k tem de ser yes ou no" ;; esac
+  done
+  is_uint "${CFG[FORTICLIENT_SAML_PORT]}" && (( CFG[FORTICLIENT_SAML_PORT] >= 1 && CFG[FORTICLIENT_SAML_PORT] <= 65535 )) \
+    || die $EX_CONFIG "FORTICLIENT_SAML_PORT invalido"
+  # 0.14.0: origem da credencial do EAP (opcao A). password = Keychain/marcador
+  # (FORTICLIENT_PASS_*); saml = tokenid do SSO pelo browser do sistema (sec. 26).
+  case "${CFG[FORTICLIENT_AUTH]}" in password|saml) ;; *) die $EX_CONFIG "FORTICLIENT_AUTH tem de ser password ou saml" ;; esac
+  [[ "${CFG[FORTICLIENT_AUTH]}" == saml && "${CFG[FORTICLIENT_XAUTH]}" != yes ]] \
+    && die $EX_CONFIG "FORTICLIENT_AUTH=saml exige FORTICLIENT_XAUTH=yes (o tokenid vai no campo password da opcao A)"
+  is_uint "${CFG[FORTICLIENT_SAML_REDIRECT_PORT]}" && (( CFG[FORTICLIENT_SAML_REDIRECT_PORT] == 0 || ( CFG[FORTICLIENT_SAML_REDIRECT_PORT] >= 1024 && CFG[FORTICLIENT_SAML_REDIRECT_PORT] <= 65535 ) )) \
+    || die $EX_CONFIG "FORTICLIENT_SAML_REDIRECT_PORT tem de ser 0 (porta livre) ou um inteiro entre 1024 e 65535"
+  [[ -z "${CFG[FORTICLIENT_FCTUID]}" ]] || fct_fctuid_ok "${CFG[FORTICLIENT_FCTUID]}" \
+    || die $EX_CONFIG "FORTICLIENT_FCTUID invalido (16 a 63 letras, digitos e . _ -)"
+  local caf="${CFG[FORTICLIENT_SAML_CA_FILE]}"
+  if [[ -n "$caf" ]]; then
+    [[ "$caf" == /[A-Za-z0-9._/-]## && "$caf/" != */../* && "$caf/" != */./* && "$caf" != *//* ]] \
+      || die $EX_CONFIG "FORTICLIENT_SAML_CA_FILE tem de ser um caminho absoluto (letras, digitos e . _ - /, sem '.', '..' nem '//')"
+  fi
+  is_uint "${CFG[FORTICLIENT_SAML_TIMEOUT]}" && (( CFG[FORTICLIENT_SAML_TIMEOUT] >= 10 && CFG[FORTICLIENT_SAML_TIMEOUT] <= 900 )) \
+    || die $EX_CONFIG "FORTICLIENT_SAML_TIMEOUT tem de ser um inteiro entre 10 e 900"
+  is_uint "${CFG[FORTICLIENT_SAML_HTTP_TIMEOUT]}" && (( CFG[FORTICLIENT_SAML_HTTP_TIMEOUT] >= 1 && CFG[FORTICLIENT_SAML_HTTP_TIMEOUT] <= 120 )) \
+    || die $EX_CONFIG "FORTICLIENT_SAML_HTTP_TIMEOUT tem de ser um inteiro entre 1 e 120"
+  is_uint "${CFG[FORTICLIENT_REPLY_TIMEOUT]}" && (( CFG[FORTICLIENT_REPLY_TIMEOUT] >= 1 && CFG[FORTICLIENT_REPLY_TIMEOUT] <= 120 )) \
+    || die $EX_CONFIG "FORTICLIENT_REPLY_TIMEOUT tem de ser um inteiro entre 1 e 120"
+  local kc p
+  for p in PSK PASS; do
+    [[ "${CFG[FORTICLIENT_${p}_SERVICE]}" == [A-Za-z0-9._@-]## && ${#CFG[FORTICLIENT_${p}_SERVICE]} -le 128 ]] \
+      || die $EX_CONFIG "FORTICLIENT_${p}_SERVICE invalido (letras, digitos e . _ @ -, maximo 128)"
+    [[ -z "${CFG[FORTICLIENT_${p}_ACCOUNT]}" || ( "${CFG[FORTICLIENT_${p}_ACCOUNT]}" == [A-Za-z0-9._@-]## && ${#CFG[FORTICLIENT_${p}_ACCOUNT]} -le 128 ) ]] \
+      || die $EX_CONFIG "FORTICLIENT_${p}_ACCOUNT invalido (letras, digitos e . _ @ -, maximo 128)"
+    kc="${CFG[FORTICLIENT_${p}_KEYCHAIN]}"
+    if [[ -n "$kc" ]]; then
+      [[ "$kc" == /[A-Za-z0-9._/-]## && "$kc/" != */../* && "$kc/" != */./* && "$kc" != *//* ]] \
+        || die $EX_CONFIG "FORTICLIENT_${p}_KEYCHAIN tem de ser um caminho absoluto (letras, digitos e . _ - /, sem '.', '..' nem '//')"
+    fi
+  done
+}
+
+
+be_forticlient_preflight() {
+  # Opcao A (xauth_enabled=1): sem user o fctctld segue um caminho nao testado
+  # (sec. 12.2). So o `up` monta o CONNECT, por isso so o `up` o exige: status,
+  # down e config continuam a funcionar com um config sem utilizador.
+  # Com o SSO o user do EAP e o fctUID (0.14.5, sec. 35): o FORTICLIENT_USER nao e preciso.
+  if [[ "$1" == up && "${CFG[FORTICLIENT_XAUTH]}" == yes && "${CFG[FORTICLIENT_AUTH]}" != saml && -z "${CFG[FORTICLIENT_USER]}" ]]; then
+    die $EX_CONFIG "FORTICLIENT_XAUTH=yes exige FORTICLIENT_USER para o up (ou FORTICLIENT_XAUTH=no, ou FORTICLIENT_AUTH=saml)"
+  fi
+  if [[ "$1" == up ]] && (( ${#CFG_DEPRECATED} )); then
+    warn "chaves obsoletas ignoradas no config: ${CFG_DEPRECATED[*]} (pode apagar essas linhas)"
+  fi
+  if [[ "${CFG[FORTICLIENT_MODE]}" == real && "$1" != status ]]; then
+    [[ -n "${CFG[FORTICLIENT_P12PATH]}" ]] && fct_check_p12 "${CFG[FORTICLIENT_P12PATH]}"
+  fi
+  [[ -d "$FCT_HOME" ]] || die $EX_BACKEND "FortiClient nao encontrado em $FCT_HOME"
+  return 0
+}
+
+# O certificado so sera lido no modo real (para a autenticacao por certificado,
+# a uniao preshared_key/cert_file da ipsec_conn_config; nunca vai no CONNECT
+# PSK/SAML). Regras (D8, R2): ficheiro regular do proprio utilizador, caminho
+# canonico SEM links em nenhum componente, e modo exatamente 600 ou 400.
+fct_check_p12() {
+  local f=$1 meta mode
+  [[ -f "$f" && ! -L "$f" ]] || die $EX_CONFIG "FORTICLIENT_P12PATH nao e um ficheiro regular"
+  [[ "${f:A}" == "$f" ]] || die $EX_CONFIG "FORTICLIENT_P12PATH passa por um link (use o caminho canonico, sem links em nenhum diretorio)"
+  meta=$(stat -f '%Lp %u' -- "$f" 2>/dev/null) || die $EX_CONFIG "nao consigo ler as permissoes de FORTICLIENT_P12PATH"
+  mode=${meta% *}
+  (( ${meta#* } == UID )) || die $EX_CONFIG "FORTICLIENT_P12PATH pertence a outro utilizador"
+  [[ "$mode" == (600|400) ]] || die $EX_CONFIG "FORTICLIENT_P12PATH tem o modo $mode; tem de ser 600 ou 400 (corre: chmod 600 no ficheiro)"
+}
+
+# D6: o estado e o do NOSSO tunel: uma interface utun com endereco dentro de
+# FORTICLIENT_TUNNEL_NET (a faixa que o gateway deste perfil atribui). Um iked
+# ou um servico NE do FortiClient sozinhos nao chegam: podem ser de outro perfil.
+# Limite: o protocolo nao tem mensagem de estado (sec. 10.1); outro perfil com a
+# mesma faixa de enderecos seria indistinguivel por leitura local.
+fct_our_tunnel() {
+  local net="${CFG[FORTICLIENT_TUNNEL_NET]%/*}" len="${CFG[FORTICLIENT_TUNNEL_NET]#*/}"
+  local mask=$(( (0xFFFFFFFF << (32 - len)) & 0xFFFFFFFF ))
+  local want=$(( $(ip2int "$net") & mask )) iface addr
+  ifconfig 2>/dev/null | awk '
+    /^[a-z]/ { iface=$1; sub(":", "", iface) }
+    $1=="inet" && iface ~ /^utun[0-9]+$/ { print iface, $2 }' | while read -r iface addr; do
+    [[ "$addr" == <0-255>.<0-255>.<0-255>.<0-255> ]] || continue
+    if (( ($(ip2int "$addr") & mask) == want )); then
+      print -r -- "$iface $addr"; return 0
+    fi
+  done
+  return 1
+}
+
+be_forticlient_state() {
+  fct_our_tunnel >/dev/null && print Connected || print Disconnected
+}
+be_forticlient_owns_forticlient() { return 0 }
+be_forticlient_tunnel_detail()    { local t; t=$(fct_our_tunnel) && print -r -- "interface $t" }
+
+be_forticlient_dry_run()      { [[ "${CFG[FORTICLIENT_MODE]}" == dry-run ]] }
+be_forticlient_label()        { print -r -- "forticlient (perfil \"${CFG[FORTICLIENT_VPNNAME]}\", ${CFG[FORTICLIENT_MODE]})" }
+be_forticlient_tunnel_iface() { print -r -- 'utun<->' }
+be_forticlient_start() {
+  if ! be_forticlient_dry_run; then
+    fct_up_lock
+    if [[ "$(be_forticlient_state)" == Connected ]]; then info "ja ligado por outro 'vpn up'"; return 0; fi
+  fi
+  fct_dispatch connect
+}
+# 0.14.7: dois `up` ao mesmo tempo criavam dois processos `hold` e o ficheiro so
+# guardava um. O lock (fcntl) e deste processo: solta-se quando ele sai, mesmo com KILL.
+fct_up_lock() {
+  fct_cache_ready
+  local f="$CACHE_DIR/fct-up.lock"
+  [[ -e "$f" || -L "$f" ]] || ( umask 077; : >> "$f" )
+  [[ -f "$f" ]] && fct_owned_private "$f" || die $EX_BACKEND "ficheiro de lock inseguro: $f; nada enviado"
+  zsystem flock -t 0 "$f" 2>/dev/null || die $EX_CONFLICT "ja ha outro 'vpn up' a decorrer; espere que termine; nada enviado"
+}
+# O estado so tem Connected/Disconnected (nao ha "a ligar"): com SAML o tunel so
+# aparece depois da autenticacao no browser. Graca 0 = sem graca: so o timeout
+# conta (codigo 5, "a tentativa pode continuar").
+be_forticlient_start_grace()  { print -r -- 0 }
+be_forticlient_stop() {
+  fct_dispatch disconnect || return
+  be_forticlient_dry_run || fct_holder_stop
+}
+# Chamado no inicio do down e quando o up falha: um processo que segura uma
+# tentativa sem tunel e terminado; com o tunel de pe, e o stop que trata dele.
+be_forticlient_cancel() {
+  be_forticlient_dry_run && return 0
+  [[ "$(be_forticlient_state)" == Connected ]] || fct_holder_stop
+}
+# 0.14.6: prova de ligacao sem CHECK_ROUTE: a utun (descoberta pelo endereco, nunca fixa)
+# e as rotas que saem por ela. So informa: sem rotas avisa, nao falha.
+fct_tunnel_routes() {   # interface endereco -> destinos, um por linha
+  netstat -rn -f inet 2>/dev/null | awk -v i="$1" -v a="$2" \
+    '$4==i && $1!=a && $1!=a"/32" && $1 !~ /^(224|239|255)\./ { print $1 }'
+}
+be_forticlient_post_up() {
+  local t; t=$(fct_our_tunnel)
+  if [[ -n "$t" ]]; then
+    local -a r; r=("${(@f)$(fct_tunnel_routes ${=t})}"); r=(${r:#})
+    if (( ${#r} )); then info "tunel: $t; ${#r} rotas por ele: ${(j:, :)r[1,8]}$( (( ${#r} > 8 )) && print -n ', ...')"
+    else warn "tunel: $t, mas nenhuma rota sai por ele: os recursos da VPN podem nao estar acessiveis"; fi
+  fi
+  fct_holder_pid || warn "nenhum processo mantem a ligacao de controlo ao fctctld: o tunel pode cair dentro de segundos (confirme com 'vpn status')"
+}
+
+# --- Processo que mantem o fd de controlo aberto (0.14.6, sec. 36) -------------
+# O tunel cai ~2 s depois de o fd fechar (visto ao vivo). O `send --hold` deixa um
+# `fct-msg hold` com o mesmo socket e grava logo "pid inicio" (0.14.7: e o auxiliar
+# que grava, inicio em UTC, para nao haver intervalo sem registo) para o `down` o
+# terminar. So se mata um processo nosso, com esse inicio e esse comando (um pid
+# reutilizado nao confere).
+readonly FCT_HOLD_FILE="$CACHE_DIR/fct-hold"
+fct_holder_start_time() { LC_ALL=C TZ=UTC0 command ps -o lstart= -p "$1" 2>/dev/null | sed 's/ *$//' }
+fct_holder_pid() {   # REPLY = pid do processo vivo; 1 se nao houver
+  REPLY=
+  [[ -f "$FCT_HOLD_FILE" ]] && fct_owned_private "$FCT_HOLD_FILE" || return 1
+  local pid s; read -r pid s < "$FCT_HOLD_FILE"
+  is_uint "$pid" && (( pid > 1 )) && [[ -n "$s" && "$(fct_holder_start_time $pid)" == "$s" ]] || return 1
+  local c; c=$(command ps -o uid= -o command= -p "$pid" 2>/dev/null)
+  [[ "$c" == [[:space:]]#${UID}[[:space:]]##*fct-msg\ hold[[:space:]]# ]] || return 1
+  REPLY=$pid
+}
+fct_holder_stop() {
+  local i was=; [[ -f "$FCT_HOLD_FILE" ]] && was=$(<"$FCT_HOLD_FILE")
+  if fct_holder_pid; then
+    kill -TERM $REPLY 2>/dev/null
+    for i in {1..20}; do fct_holder_pid || break; sleep 0.1; done
+    log INFO "ligacao de controlo fechada"
+  fi
+  # Se entretanto um `up` gravou outro processo, esse registo fica.
+  [[ -f "$FCT_HOLD_FILE" && "$(<"$FCT_HOLD_FILE")" != "$was" ]] || command rm -f -- "$FCT_HOLD_FILE"
+  return 0
+}
+
+be_forticlient_status_text() {
+  print -r -- "fonte:       leitura local (o protocolo do FortiClient nao tem mensagem de estado)"
+  local t; t=$(fct_our_tunnel) && print -r -- "tunel:       $t (dentro de ${CFG[FORTICLIENT_TUNNEL_NET]})" \
+    || print -r -- "tunel:       nenhuma utun em ${CFG[FORTICLIENT_TUNNEL_NET]}"
+  if fct_holder_pid; then print -r -- "controlo:    mantido pelo processo $REPLY (termina com 'vpn down')"
+  elif [[ -n "$t" ]]; then print -r -- "controlo:    sem processo do vpn (ligado pela GUI?)"; fi
+}
+be_forticlient_status_json() {
+  print -rn -- ",\"dry_run\":$(be_forticlient_dry_run && print true || print false),\"state_source\":\"local\""
+}
+
+# Auxiliar Swift compilado uma vez para a cache (a versao interpretada demora
+# ~20 s no primeiro arranque). O nome inclui o SHA-256 da fonte.
+#
+# Integridade (D1): antes de cada execucao confirma-se que
+#   - a cache e um diretorio (nao link) do proprio utilizador, sem escrita g/o;
+#   - o binario e o seu manifesto (<bin>.sha256, escrito na compilacao) sao
+#     ficheiros regulares do utilizador, sem escrita g/o;
+#   - o binario e Mach-O e o seu SHA-256 e o do manifesto.
+# Cache insegura: recusa ($EX_BACKEND). Binario que nao confere: apaga-o e
+# recompila; nunca o executa.
+# Limite: o manifesto vive ao lado do binario, por isso isto nao defende contra
+# codigo que ja corre como o proprio utilizador. Por isso (R1), no modo real a
+# cache NUNCA e usada: o auxiliar e recompilado da fonte a cada envio, num
+# diretorio privado apagado a saida.
+# Compilacao (R3): sempre num diretorio privado <cache>/.fct-build.XXXXXX, com o
+# swiftc em segundo plano e `wait`, para que INT/TERM/HUP sejam tratados logo:
+# fct_cleanup mata o swiftc e apaga o diretorio. Restos com mais de 60 minutos
+# (SIGKILL, versoes antigas) sao apagados no arranque seguinte.
+# Corre na shell principal (nunca dentro de $(...)), para que as falhas saiam
+# com $EX_BACKEND e nao sejam convertidas noutro codigo (D7).
+FCT_HELPER_BIN=""
+FCT_CHILD=""
+typeset -a FCT_CLEANUP
+
+fct_cleanup() {
+  if [[ -n "$FCT_CHILD" ]]; then
+    kill -TERM $FCT_CHILD 2>/dev/null; wait $FCT_CHILD 2>/dev/null; FCT_CHILD=""
+  fi
+  (( ${#FCT_CLEANUP} )) && command rm -rf -- "${FCT_CLEANUP[@]}"
+  FCT_CLEANUP=()
+}
+
+fct_owned_private() {   # caminho: do utilizador, nao e link, sem escrita g/o
+  local p=$1 meta
+  [[ -e "$p" && ! -L "$p" ]] || return 1
+  meta=$(stat -f '%Lp %u' -- "$p" 2>/dev/null) || return 1
+  (( ${meta#* } == UID && (8#${meta% *} & 8#022) == 0 ))
+}
+
+fct_helper_trusted() {  # bin manifesto
+  local bin=$1 man=$2 want got magic
+  [[ -f "$bin" && -f "$man" ]] || return 1
+  fct_owned_private "$bin" && fct_owned_private "$man" || return 1
+  magic=$(head -c 4 -- "$bin" 2>/dev/null | xxd -p) || return 1
+  [[ "$magic" == (cffaedfe|cefaedfe|cafebabe) ]] || return 1
+  want=$(head -n 1 -- "$man" 2>/dev/null)
+  got=$(shasum -a 256 -- "$bin" 2>/dev/null | cut -d' ' -f1)
+  [[ "$want" == [0-9a-f](#c64) && "$got" == "$want" ]]
+}
+
+fct_cache_ready() {
+  if [[ ! -e "$CACHE_DIR" && ! -L "$CACHE_DIR" ]]; then
+    mkdir -p -m 700 -- "$CACHE_DIR" || die $EX_BACKEND "nao consegui criar $CACHE_DIR"
+  fi
+  [[ -d "$CACHE_DIR" ]] && fct_owned_private "$CACHE_DIR" \
+    || die $EX_BACKEND "cache insegura: $CACHE_DIR tem de ser um diretorio teu, sem link nem escrita para grupo/outros (chmod 700)"
+  local -a stale
+  stale=($CACHE_DIR/.fct-(build|msg).*(DNmm+60))
+  (( ${#stale} )) && command rm -rf -- "${stale[@]}"
+  return 0
+}
+
+# Diretorio de compilacao privado (700), registado para limpeza a saida.
+fct_build_dir() {
+  local d
+  d=$(mktemp -d "$CACHE_DIR/.fct-build.XXXXXX") || die $EX_BACKEND "nao consegui criar um diretorio temporario em $CACHE_DIR"
+  FCT_CLEANUP+=("$d")
+  REPLY=$d
+}
+
+# fct_compile <fonte> <dir>: compila para <dir>/fct-msg e escreve o manifesto.
+fct_compile() {
+  local src=$1 dir=$2 rc=0
+  command -v swiftc >/dev/null || die $EX_BACKEND "swiftc nao existe (xcode-select --install)"
+  (( QUIET )) || print -ru2 -- "vpn: a compilar o auxiliar fct-msg..."
+  swiftc -O -o "$dir/fct-msg" -- "$src" >/dev/null 2>&1 </dev/null &
+  FCT_CHILD=$!
+  wait $FCT_CHILD || rc=$?
+  FCT_CHILD=""
+  (( rc == 0 )) || die $EX_BACKEND "a compilacao de $src falhou (swiftc)"
+  chmod 700 "$dir/fct-msg" || die $EX_BACKEND "nao consegui proteger o auxiliar compilado"
+  shasum -a 256 -- "$dir/fct-msg" | cut -d' ' -f1 >| "$dir/fct-msg.sha256" \
+    || die $EX_BACKEND "nao consegui escrever o manifesto do auxiliar"
+}
+
+# fct_helper_ensure [cache|fresh]: prepara FCT_HELPER_BIN.
+#   cache  (dry-run) reutiliza o binario em cache se conferir; senao recompila
+#   fresh  (modo real, R1) recompila sempre num diretorio privado; a cache nao e lida
+fct_helper_ensure() {
+  local mode=${1:-cache}
+  local src="$VPN_CLI_ROOT/libexec/fct-msg.swift"
+  [[ -r "$src" ]] || die $EX_BACKEND "auxiliar em falta: $src"
+  fct_cache_ready
+  local dir
+  if [[ "$mode" == fresh ]]; then
+    fct_build_dir; dir=$REPLY
+    fct_compile "$src" "$dir"
+    fct_helper_trusted "$dir/fct-msg" "$dir/fct-msg.sha256" || die $EX_BACKEND "o auxiliar acabado de compilar nao confere"
+    FCT_HELPER_BIN="$dir/fct-msg"
+    return 0
+  fi
+  local sum bin man
+  sum=$(shasum -a 256 -- "$src" | cut -c1-16) || die $EX_BACKEND "nao consegui calcular o SHA-256 de $src"
+  bin="$CACHE_DIR/fct-msg-$sum"; man="$bin.sha256"
+  if ! fct_helper_trusted "$bin" "$man"; then
+    if [[ -e "$bin" || -L "$bin" || -e "$man" || -L "$man" ]]; then
+      warn "auxiliar em cache nao confere (conteudo, dono ou permissoes); a recompilar"
+      command rm -f -- "$bin" "$man" || die $EX_BACKEND "nao consegui apagar o auxiliar suspeito $bin"
+    fi
+    fct_build_dir; dir=$REPLY
+    fct_compile "$src" "$dir"
+    mv -f -- "$dir/fct-msg" "$bin" && mv -f -- "$dir/fct-msg.sha256" "$man" \
+      || die $EX_BACKEND "nao consegui instalar o auxiliar em $CACHE_DIR"
+    command rm -rf -- "$dir"
+    fct_helper_trusted "$bin" "$man" || die $EX_BACKEND "o auxiliar acabado de compilar nao confere"
+  fi
+  FCT_HELPER_BIN=$bin
+}
+
+# Execucao do auxiliar ja verificado. Os argumentos so levam numeros; os campos
+# vao por stdin (D2).
+fct_exec() { "$FCT_HELPER_BIN" "$@" }
+
+# Campos da mensagem, seguidos para o auxiliar SO por stdin (D2). Valores do
+# perfil real example-vpn (docs/re-fctctld.md sec. 12.1 e 12.2), nos
+# offsets corrigidos do sec. 13 (os do auxiliar):
+#   auth_method=0, cert_storage=0     confirmados (portao local do fctctld + perfil)
+#   adv_settings_enabled=1            default do _ipsec_init_conn_config (decide se o xauth conta)
+#   sso_enabled / ike_saml_port / external_browser   de FORTICLIENT_SAML, _SAML_PORT, _EXTERNAL_BROWSER
+#   xauth_enabled                     FORTICLIENT_XAUTH: yes = opcao A (1, user + marcador),
+#                                     no = opcao B (0, sem credenciais). A vs B: decide a PoC real.
+#   restantes ike_settings            copia do perfil (por analogia, risco baixo)
+#   dh_groups_new="20"                o grupo DH da fase 1 que o fctctld poe no iked.conf
+#                                     (iked_conf_gen_config_file le esta STRING em
+#                                     struct+0x477c = pacote 0x4790; vazia => "5",
+#                                     MODP_1536; sec. 20.4a). O int dh_group (0x478c)
+#                                     nao e o que o gerador le; fica igual ao perfil.
+#   p2_* (ipsec_settings, fase 2)     copia do perfil; dh_group, key_life e
+#                                     key_life_kbytes sao lidos pelo fctctld (sec. 13.3)
+# NAO preenchidos (ficam a zero): preshared_key (segredo; nunca daqui),
+# key_life_type (sem chave no perfil), e os campos ocultos
+# 0x4bac/0x4bb8 (sec. 13.2, recomendacao do security).
+# O user sai redigido no modo simulado (D4) e vai real no modo real; a password
+# e o marcador, nao um segredo.
+# ori_server e p12path NAO existem nesta struct (sao do ramo SSL-VPN): nao vao.
+# server: so o host; o fctctld faz strlcpy + _resolv_addr, uma porta nao resolve.
+# DISCONNECT (sec. 12.3): o handler 5 so le o server; e o unico campo.
+fct_fields() {
+  local kind=$1 server="${CFG[FORTICLIENT_SERVER]%%:*}"
+  if [[ $kind == disconnect ]]; then
+    reply=("server=$server")
+    return 0
+  fi
+  local sso=0 ext=0
+  [[ "${CFG[FORTICLIENT_SAML]}" == yes ]] && sso=1
+  [[ "${CFG[FORTICLIENT_EXTERNAL_BROWSER]}" == yes ]] && ext=1
+  reply=(
+    "vpnname=${CFG[FORTICLIENT_VPNNAME]}" "server=$server"
+    auth_method=0 cert_storage=0 adv_settings_enabled=1
+    ike_version=2 ike_eap_method=0 external_browser=$ext fido_auth=0
+    sso_enabled=$sso "ike_saml_port=${CFG[FORTICLIENT_SAML_PORT]}"
+    exg_mode=aggressive dh_group=20 dh_groups_new=20 "proposals=AES128|SHA1,AES256|SHA256"
+    key_life=86400 dpd_enabled=1 natt_enabled=1 sase_mode_enabled=0 transport_mode=0
+    udp_port=4500 tcp_port=443 vip_enabled=1 mode_cfg_enabled=1
+    "p2_proposals=AES128|SHA1,AES256|SHA256" p2_dh_group=20 p2_key_life=43200
+    p2_key_life_kbytes=5120 p2_replay_detection_enabled=0 p2_pfs_enabled=1
+  )
+  if [[ "${CFG[FORTICLIENT_XAUTH]}" == yes ]]; then
+    # Opcao A: o preflight do up ja garantiu o user.
+    # No modo simulado o user sai redigido (D4); no real vai o FORTICLIENT_USER,
+    # so por stdin (D2), e nunca e mostrado nem registado.
+    local user=$FCT_REDACTED
+    be_forticlient_dry_run || user=${CFG[FORTICLIENT_USER]}
+    reply+=(xauth_enabled=1 "user=$user" "password=$FCT_XAUTH_PLACEHOLDER")
+  else
+    reply+=(xauth_enabled=0)   # opcao B: o fctctld nao pede credenciais
+  fi
+}
+
+fct_msgtype() {
+  case $1 in
+    connect) print -r -- "$FCT_MSGTYPE_CONNECT" ;;
+    disconnect) print -r -- "$FCT_MSGTYPE_DISCONNECT" ;;
+  esac
+}
+
+# request_id (D3): microssegundos desde 1970 (cresce entre pedidos, mesmo no
+# mesmo segundo) e cabe sempre em int64. VPN_CLI_REQUEST_ID (testes) e validado.
+fct_request_id() {
+  local rid
+  if [[ -n "${VPN_CLI_REQUEST_ID:-}" ]]; then
+    rid=$VPN_CLI_REQUEST_ID
+    [[ "$rid" == <-> ]] || die $EX_CONFIG "VPN_CLI_REQUEST_ID tem de ser um inteiro entre 0 e 9223372036854775807"
+    rid=${rid##0#}; [[ -z "$rid" ]] && rid=0
+    if (( ${#rid} > 19 )) || [[ ${#rid} -eq 19 && "$rid" > 9223372036854775807 ]]; then
+      die $EX_CONFIG "VPN_CLI_REQUEST_ID tem de ser um inteiro entre 0 e 9223372036854775807"
+    fi
+  else
+    local frac="${EPOCHREALTIME#*.}000000"
+    rid="${EPOCHREALTIME%.*}${frac[1,6]}"
+  fi
+  print -r -- "$rid"
+}
+
+# Guarda de tamanho (sec. 11.5, 12.3): o fctctld copia/le um tamanho fixo a
+# partir do byte 0x14 sem validar o que recebeu. So passa um pacote (hex) com
+# EXATAMENTE o tamanho da sua mensagem (connect $FCT_PACKET_SIZE, disconnect
+# $FCT_DISCONNECT_SIZE), esse valor declarado no offset 0 e o msgtype certo no 8.
+fct_assert_sendable() {   # hex kind
+  local hex=$1 what=${2:-?} n declared mtype expected want
+  case $what in
+    connect) expected=$FCT_PACKET_SIZE want=$FCT_MSGTYPE_CONNECT ;;
+    disconnect) expected=$FCT_DISCONNECT_SIZE want=$FCT_MSGTYPE_DISCONNECT ;;
+    *) die $EX_ERROR "recusado: mensagem desconhecida ($what); nada enviado" ;;
+  esac
+  n=$(( ${#hex} / 2 ))
+  if [[ -z "$hex" || "$hex" == *[^0-9a-f]* ]] || (( ${#hex} % 2 || n < 12 )); then
+    die $EX_ERROR "recusado: pacote $what mal formado ($n bytes); nada enviado"
+  fi
+  declared=$(( 16#${hex[7,8]}${hex[5,6]}${hex[3,4]}${hex[1,2]} ))
+  mtype=$(( 16#${hex[23,24]}${hex[21,22]}${hex[19,20]}${hex[17,18]} ))
+  (( mtype == want )) \
+    || die $EX_ERROR "recusado: pacote $what com msgtype $mtype (esperado $want); nada enviado"
+  if (( n != expected || declared != n )); then
+    local why="tamanho invalido"
+    (( n < expected || declared < expected )) && why="curto demais: o fctctld (root) leria fora do buffer"
+    die $EX_ERROR "recusado: pacote $what com $n bytes (declarados $declared); tem de ter exatamente $expected ($why); nada enviado"
+  fi
+}
+
+# Conta do item da PSK no Keychain: FORTICLIENT_PSK_ACCOUNT ou, por omissao, o
+# nome do perfil.
+# Conta do item no Keychain (PSK ou PASS): FORTICLIENT_<p>_ACCOUNT ou, por
+# omissao, o nome do perfil.
+# Conta do item no Keychain (#12, 0.16.1). Precedencia:
+#   1. FORTICLIENT_<p>_ACCOUNT explicito -> permite partilhar segredo entre perfis;
+#   2. o NOME DO PERFIL (PROFILE_NAME), unico por construcao -> isola por omissao,
+#      mesmo que dois perfis tenham o mesmo FORTICLIENT_VPNNAME;
+#   3. sem perfil (config legado/exato): o FORTICLIENT_VPNNAME, como antes de 0.16.1.
+fct_kc_account() {
+  local a=${CFG[FORTICLIENT_$1_ACCOUNT]}
+  [[ -n "$a" ]] && { print -r -- "$a"; return }
+  [[ -n "$PROFILE_NAME" ]] && { print -r -- "$PROFILE_NAME"; return }
+  print -r -- "${CFG[FORTICLIENT_VPNNAME]}"
+}
+# Le um item do Keychain para REPLY2 (valor, nunca em argv) e FCT_KC_RC (codigo).
+typeset -g REPLY2= FCT_KC_RC=0
+fct_kc_fetch() {   # servico conta [keychain]
+  local -a a=(find-generic-password -s "$1" -a "$2" -w)
+  [[ -n "$3" ]] && a+=("$3")
+  REPLY2=$("$FCT_SECURITY_BIN" "${a[@]}" 2>/dev/null); FCT_KC_RC=$?
+}
+
+# Segredo do Keychain (PSK 0.12.0; password do utilizador 0.13.0). So no modo
+# real, so para o CONNECT. Uso: fct_kc_read PSK|PASS. Devolve o valor em REPLY
+# (nunca impresso). D2: o valor sai do stdout do `security` para esta variavel
+# e daqui, por stdin, para o auxiliar; nunca vai para argv, log, ficheiro ou
+# saida. O stderr do `security` e descartado. Falha => die ANTES de montar ou
+# enviar o pacote (um CONNECT sem PSK falha na IKE_AUTH; sem a password, o
+# EAP-MSCHAPv2 da erro 691).
+# Codigos do `security`: 44 = item inexistente (errSecItemNotFound); 51/128 =
+# acesso negado/cancelado no dialogo do macOS; outros = Keychain trancado, etc.
+fct_kc_read() {
+  REPLY=
+  local p=$1 what max sec
+  case $p in
+    PSK)  what="a PSK";                    max=$FCT_PSK_MAX;  sec="PSK no Keychain" ;;
+    PASS) what="a password do utilizador"; max=$FCT_PASS_MAX; sec="Password no Keychain" ;;
+    *) die $EX_ERROR "fct_kc_read: segredo desconhecido: $p" ;;
+  esac
+  local svc=${CFG[FORTICLIENT_${p}_SERVICE]} acct=$(fct_kc_account $p) kc=${CFG[FORTICLIENT_${p}_KEYCHAIN]}
+  local legacy=${CFG[FORTICLIENT_VPNNAME]}
+  local where; where=$(fct_redact "servico \"$svc\", conta \"$acct\"${kc:+, keychain $kc}")   # D4, se a conta for o user
+  [[ -z "$kc" || -f "$kc" ]] || die $EX_CONFIG "o keychain FORTICLIENT_${p}_KEYCHAIN nao existe ($kc); nada enviado"
+  local v rc
+  fct_kc_fetch "$svc" "$acct" "$kc"; v=$REPLY2; rc=$FCT_KC_RC; REPLY2=
+  # Migracao (#12, 0.16.1): se a conta por omissao e o nome do perfil e nao se achou
+  # o item, o segredo pode ter sido gravado sob a conta antiga (=VPNNAME). Tenta-a,
+  # usa-a e avisa para migrar. So sem conta explicita e quando as contas diferem.
+  if (( rc == 44 )) && [[ -z "${CFG[FORTICLIENT_${p}_ACCOUNT]}" && -n "$PROFILE_NAME" && -n "$legacy" && "$acct" != "$legacy" ]]; then
+    fct_kc_fetch "$svc" "$legacy" "$kc"
+    if (( FCT_KC_RC == 0 )); then
+      v=$REPLY2; rc=0
+      warn "${what#a } lida do Keychain sob a conta antiga \"$legacy\" (=VPNNAME); desde 0.16.1 a conta por omissao e o nome do perfil \"$PROFILE_NAME\". Migre com: security add-generic-password -s $svc -a $PROFILE_NAME -w   (ver README, '$sec'), ou defina FORTICLIENT_${p}_ACCOUNT=$legacy no perfil para manter a conta antiga"
+    fi
+    REPLY2=
+  fi
+  case $rc in
+    0) ;;
+    44) v=; die $EX_CONFIG "${what#a } nao encontrada no Keychain ($where); grave-a com: security add-generic-password -s $svc -a $(fct_redact "$acct") -w   (ver README, '$sec'); nada enviado" ;;
+    *) v=; die $EX_PERM "nao consegui ler $what do Keychain ($where; codigo $rc do security: acesso negado, dialogo cancelado ou Keychain trancado); nada enviado" ;;
+  esac
+  local -i n
+  () { setopt local_options no_multibyte; n=${#v} }
+  if (( n == 0 )); then v=; die $EX_CONFIG "$what no Keychain esta vazia ($where); nada enviado"; fi
+  if (( n > max )); then v=; die $EX_CONFIG "$what no Keychain tem $n bytes; o CONNECT aceita no maximo $max ($where); nada enviado"; fi
+  if [[ "$v" == *[[:cntrl:]]* ]]; then v=; die $EX_CONFIG "$what no Keychain tem caracteres de controlo ($where); nada enviado"; fi
+  REPLY=$v; v=
+}
+
+# SSO/SAML pelo browser do sistema (0.14.0, sec. 26-28). So no modo real, so no
+# CONNECT, depois da PSK e antes de montar. O `fct-msg saml` escuta em
+# 127.0.0.1:FORTICLIENT_SAML_REDIRECT_PORT (0 = porta livre), faz o POST
+# https://<host>:FORTICLIENT_SAML_PORT/saml_login? com REDIRECT_PORT e UID (sempre
+# presente: o fctUID, ver fct_fctuid), abre no browser o window.location devolvido (/saml?<id>), apanha
+# o id do redirect, troca-o no auth_id e devolve o tokenid e o username. D2: os dois
+# saem do stdout do auxiliar para variaveis e daqui, por stdin, para o build;
+# nunca vao para argv, log, ficheiro ou saida, e entram em FCT_SECRETS (D4) ate
+# ao fim do envio. O cookie do login fica no browser do sistema (a sessao HTTP do
+# auxiliar e efemera). Falha => die ANTES de montar: nada enviado.
+# Devolve o tokenid em REPLY, o UID em FCT_SAML_UID (o user do EAP) e o username
+# do SSO em FCT_SAML_USER (informativo). O tempo a espera do
+# browser fica em FCT_PREP_SECS: o `up` nao o conta no CONNECT_TIMEOUT.
+# TLS: validacao do sistema; FORTICLIENT_SAML_CA_FILE junta ancoras (o intermedio
+# publico que o gateway nao envia, sec. 26.6), nunca desliga a validacao.
+# Testes: VPN_CLI_SAML_BASE (so http(s)://127.0.0.1:P, o mock) e VPN_CLI_SAML_OPEN
+# (o "browser" falso). Nunca usar contra o gateway real com estas variaveis.
+typeset -g FCT_SAML_USER= FCT_SAML_UID=
+# 0.15.0: browser em 2.o plano; sem redirect nestes segundos, e preciso um login e o
+# auxiliar tra-lo para a frente, com um aviso (mesmo com -q).
+readonly FCT_SAML_FRONT_AFTER=5
+# O fctUID (sec. 35): a identidade que a GUI poe no UID= do saml_login e no user do
+# EAP. Nao e aleatorio: e um id da maquina. Mesma precedencia da GUI (_GenerateUIDA2):
+# /etc/ems_id.conf, custome_machine_id.conf, UUID de hardware em maiusculas; sempre
+# sem '-', '{' e '}'. So leituras, sem root. REPLY = valor (sensivel: nunca em argv,
+# log ou ecra), FCTUID_SRC = origem. Como a GUI, o 1.o ficheiro legivel decide: com 8
+# bytes ou menos na 1.a linha vai-se direto ao UUID (0.14.6). Com mais e invalido,
+# falha em vez de cair no UUID: a GUI usaria o conteudo. Testes: VPN_CLI_EMS_ID_FILE.
+typeset -g FCTUID_SRC=
+fct_fctuid_ok() { [[ "$1" == [A-Za-z0-9._-]## ]] && (( ${#1} >= 16 && ${#1} <= 63 )) }   # 63: buffer de 0x40 com NUL
+fct_fctuid() {
+  REPLY=; FCTUID_SRC=
+  if [[ -n "${CFG[FORTICLIENT_FCTUID]}" ]]; then
+    REPLY=${CFG[FORTICLIENT_FCTUID]}; FCTUID_SRC=FORTICLIENT_FCTUID; return 0
+  fi
+  local f v= n
+  for f in "${VPN_CLI_EMS_ID_FILE:-/etc/ems_id.conf}" "$FCT_HOME/conf/custome_machine_id.conf"; do
+    [[ -f "$f" && -r "$f" ]] || continue
+    n=$(head -n 1 -- "$f" 2>/dev/null | wc -c)   # bytes, com o fim de linha (fgets)
+    (( n > 8 )) || break
+    IFS= read -r v < "$f"
+    v=${v%$'\r'}; v=${v##[[:space:]]#}; v=${v%%[[:space:]]#}; v=${v//[-\{\}]/}
+    [[ "$v" == [A-Za-z0-9._]## ]] && (( ${#v} <= 63 )) || { v=; die $EX_CONFIG "o id de maquina em $f e invalido (esperava ate 63 letras, digitos e . _); defina FORTICLIENT_FCTUID; nada enviado"; }
+    REPLY=$v; FCTUID_SRC=${f:t}; return 0
+  done
+  v=$(ioreg -rd1 -c IOPlatformExpertDevice 2>/dev/null)
+  [[ "$v" =~ '"IOPlatformUUID" = "([0-9A-Fa-f-]+)"' ]] && v=${(U)match[1]//-/} || v=
+  [[ "$v" == [0-9A-F](#c32) ]] || { v=; die $EX_ERROR "nao consegui ler o UUID de hardware do Mac (ioreg); defina FORTICLIENT_FCTUID; nada enviado"; }
+  REPLY=$v; FCTUID_SRC="UUID de hardware"
+}
+typeset -gi FCT_PREP_SECS=0
+fct_saml_login() {
+  FCT_SAML_USER=; fct_fctuid; FCT_SAML_UID=$REPLY; REPLY=
+  FCT_SECRETS+=("$FCT_SAML_UID")
+  local host=${CFG[FORTICLIENT_SERVER]%%:*} port=${CFG[FORTICLIENT_SAML_REDIRECT_PORT]}
+  local base="https://$host:${CFG[FORTICLIENT_SAML_PORT]}"
+  local -a a=(saml --port "$port" --timeout "${CFG[FORTICLIENT_SAML_TIMEOUT]}" --http-timeout "${CFG[FORTICLIENT_SAML_HTTP_TIMEOUT]}")
+  local how="a abrir o browser; conclua o login"
+  if [[ "${CFG[FORTICLIENT_SAML_BACKGROUND]}" == yes ]]; then
+    a+=(--front-after $FCT_SAML_FRONT_AFTER); how="a abrir o browser em segundo plano; se for preciso login, ele vem para a frente"
+  fi
+  local caf=${CFG[FORTICLIENT_SAML_CA_FILE]}
+  if [[ -n "$caf" ]]; then
+    [[ -f "$caf" && -r "$caf" ]] || die $EX_CONFIG "FORTICLIENT_SAML_CA_FILE nao existe ou nao se le ($caf); nada enviado"
+    a+=(--ca-file "$caf")
+  fi
+  if [[ -n "${VPN_CLI_SAML_BASE:-}" ]]; then
+    [[ "$VPN_CLI_SAML_BASE" == http(|s)://127.0.0.1:<1-65535> ]] || die $EX_CONFIG "VPN_CLI_SAML_BASE so aceita http(s)://127.0.0.1:<porta> (mock de testes)"
+    base=$VPN_CLI_SAML_BASE
+    log INFO "real: SSO contra base de teste $base"
+  fi
+  if [[ -n "${VPN_CLI_SAML_OPEN:-}" ]]; then
+    [[ "$VPN_CLI_SAML_OPEN" == /* ]] || die $EX_CONFIG "VPN_CLI_SAML_OPEN tem de ser um caminho absoluto"
+    a+=(--opener "$VPN_CLI_SAML_OPEN")
+  fi
+  a+=(--base "$base")
+  local where="127.0.0.1:$port"; (( port == 0 )) && where="127.0.0.1 (porta livre)"
+  info "SSO: a pedir o login a $base e $how (espero ate ${CFG[FORTICLIENT_SAML_TIMEOUT]}s, redirect em $where)"
+  local out rc t0=$SECONDS
+  out=$(print -rn -- "$FCT_SAML_UID" | fct_exec "${a[@]}"); rc=$?   # UID por stdin, nunca argv
+  FCT_PREP_SECS+=$(( SECONDS - t0 ))
+  local -a l; l=("${(@f)out}")
+  if (( rc == 0 )) && [[ "${l[1]:-}" == OK && -n "${l[2]:-}" ]]; then
+    REPLY=${l[2]}; FCT_SAML_USER=${l[3]:-}; out=
+    if [[ "${l[4]:-}" == frente ]]; then how="trazido para a frente"
+    elif [[ "${CFG[FORTICLIENT_SAML_BACKGROUND]}" == yes ]]; then how="segundo plano"; else how="a frente (config)"; fi
+    l=()
+    log INFO "real: SSO concluido em $(( SECONDS - t0 ))s; tokenid recebido (nunca registado)${FCT_SAML_USER:+; username devolvido pelo SSO}; browser: $how"
+    return 0
+  fi
+  out=; l[2]=; l[3]=
+  local why; why=$(fct_redact "${${l[1]:-sem resposta do auxiliar}#ERR }")
+  case $rc in
+    5)  die $EX_TIMEOUT "SSO: $why; nada enviado" ;;
+    7)  die $EX_CONFLICT "SSO: $why; feche o login SSO do FortiClient ou use FORTICLIENT_SAML_REDIRECT_PORT=0 (porta livre); nada enviado" ;;
+    8|12|13) die $EX_BACKEND "SSO: $why; nada enviado" ;;
+    *)  die $EX_ERROR "SSO: o auxiliar falhou (codigo $rc): $why; nada enviado" ;;
+  esac
+}
+
+# Monta a mensagem e, no modo simulado, mostra-a. Nunca envia.
+fct_dispatch() {
+  local kind=$1 type
+  type=$(fct_msgtype $kind)
+  [[ -n "$type" ]] || die $EX_ERROR "mensagem desconhecida: $kind"
+  local rid; rid=$(fct_request_id) || exit $?
+  if be_forticlient_dry_run; then fct_helper_ensure cache; else fct_helper_ensure fresh; fi
+  local -a fields
+  fct_fields $kind; fields=("${reply[@]}")
+  local psk_on=0 pass_on=0
+  [[ $kind == connect && "${CFG[FORTICLIENT_PSK_FROM_KEYCHAIN]}" == yes ]] && psk_on=1
+  # A password so vai com a opcao A (xauth_enabled=1): na B nao ha credenciais.
+  local saml_on=0
+  [[ $kind == connect && "${CFG[FORTICLIENT_XAUTH]}" == yes && "${CFG[FORTICLIENT_AUTH]}" == saml ]] && saml_on=1
+  (( ! saml_on )) && [[ $kind == connect && "${CFG[FORTICLIENT_XAUTH]}" == yes && "${CFG[FORTICLIENT_PASS_FROM_KEYCHAIN]}" == yes ]] && pass_on=1
+  if ! be_forticlient_dry_run && [[ $kind == connect ]]; then
+    # Os dois segredos leem-se ANTES de montar: qualquer falha sai sem enviar.
+    if (( psk_on )); then
+      fct_kc_read PSK
+      fields+=("preshared_key=$REPLY"); FCT_SECRETS+=("$REPLY"); REPLY=
+      log INFO "real: PSK lida do Keychain (servico ${CFG[FORTICLIENT_PSK_SERVICE]}); valor nunca registado"
+    else
+      warn "sem PSK no CONNECT (FORTICLIENT_PSK_FROM_KEYCHAIN=no): o gateway deste perfil recusa na IKE_AUTH (\"no pre-shared key found\")"
+    fi
+    if (( saml_on )); then
+      # 0.14.5 (sec. 35): a GUI envia init(username: fctUID, password: tokenid) e o
+      # mesmo fctUID no POST saml_login: o user (0x94) e esse valor.
+      # Nunca vazio (o fctctld saltaria o EAP) nem o username do SSO (691).
+      fct_saml_login
+      local tok=$REPLY su=$FCT_SAML_UID; REPLY=
+      FCT_SECRETS+=("$tok")
+      [[ -n "$su" ]] || { tok=; die $EX_ERROR "SSO: UID vazio; nada enviado"; }
+      if [[ -n "$FCT_SAML_USER" ]]; then
+        FCT_SECRETS+=("$FCT_SAML_USER")
+        local sl=${FCT_SAML_USER%%@*}
+        [[ "$sl" != "$FCT_SAML_USER" ]] && (( ${#sl} >= 3 )) && FCT_SECRETS+=("$sl")
+      fi
+      log INFO "real: SSO: user do EAP = fctUID, o mesmo do saml_login (origem: $FCTUID_SRC; valor nunca registado); o username do SSO nao vai no pacote"
+      fields=("${(@)fields:#(user|password)=*}" "user=$su" "password=$tok"); tok=; su=
+    elif (( pass_on )); then
+      fct_kc_read PASS
+      # Troca o marcador "x" pela password real (o auxiliar recusa chaves repetidas).
+      fields=("${(@)fields:#password=*}" "password=$REPLY"); FCT_SECRETS+=("$REPLY"); REPLY=
+      log INFO "real: password do utilizador lida do Keychain (servico ${CFG[FORTICLIENT_PASS_SERVICE]}); valor nunca registado"
+    elif [[ "${CFG[FORTICLIENT_XAUTH]}" == yes ]]; then
+      warn "password do utilizador = marcador (FORTICLIENT_PASS_FROM_KEYCHAIN=no): o EAP-MSCHAPv2 deste perfil recusa com erro 691"
+    fi
+  fi
+  local msg
+  msg=$(print -rN -- "${fields[@]}" | fct_exec build --kind "$FCT_KIND_GMSG" --msgtype "$type" --request-id "$rid" | xxd -p | tr -d '\n') \
+    || { fields=(); die $EX_ERROR "nao consegui montar a mensagem $kind"; }
+  fields=()   # a PSK (se houver) so fica no pacote; limpa-se ja a lista de campos
+  fct_assert_sendable "$msg" "$kind"
+
+  if ! be_forticlient_dry_run; then
+    fct_send_real "$kind" "$msg"
+    local rc=$?
+    msg=   # descarta o pacote (com a PSK/user) logo a seguir ao envio
+    FCT_SECRETS=(); FCT_SAML_USER=; FCT_SAML_UID=   # a resposta ja foi mapeada: nada mais a redigir
+    return $rc
+  fi
+
+  local parsed layout sha
+  parsed=$(print -rn -- "$msg" | xxd -r -p | fct_exec parse) || die $EX_ERROR "a mensagem $kind nao se le de volta"
+  layout=$(fct_exec layout) && [[ "$layout" == *"\"packet_size\":$FCT_PACKET_SIZE,"* && "$layout" == *"\"disconnect_size\":$FCT_DISCONNECT_SIZE,"* ]] \
+    || die $EX_ERROR "o layout do auxiliar nao corresponde a $FCT_PACKET_SIZE/$FCT_DISCONNECT_SIZE bytes"
+  sha=$(print -rn -- "$msg" | xxd -r -p | shasum -a 256 | cut -c1-16)
+  log INFO "dry-run: $kind msgtype=$type bytes=$(( ${#msg} / 2 )) sha256=$sha; nada enviado"
+  (( QUIET )) && return 0
+  print -r -- "[dry-run] $kind: NADA enviado; o socket $FCT_SOCKET nao foi aberto"
+  print -r -- "  kind:       $FCT_KIND_GMSG (canal ipsec_control)"
+  print -r -- "  msgtype:    $type ($kind)"
+  if [[ $kind == connect ]]; then
+    print -r -- "  corpo:      struct ipsec_conn_config (0x72ac bytes), zero-preenchida; pacote $FCT_PACKET_SIZE bytes"
+    if [[ "${CFG[FORTICLIENT_XAUTH]}" == yes ]]; then
+      print -r -- "  xauth:      opcao A (xauth_enabled=1, user + marcador de password)"
+    else
+      print -r -- "  xauth:      opcao B (xauth_enabled=0, sem credenciais)"
+    fi
+    if (( saml_on )); then
+      local rp=${CFG[FORTICLIENT_SAML_REDIRECT_PORT]}; (( rp == 0 )) && rp="porta livre"
+      print -r -- "  sso:        no modo real, POST https://${CFG[FORTICLIENT_SERVER]%%:*}:${CFG[FORTICLIENT_SAML_PORT]}/saml_login? e login no browser do sistema (redirect em 127.0.0.1, $rp${CFG[FORTICLIENT_SAML_CA_FILE]:+; ancoras TLS extra ${CFG[FORTICLIENT_SAML_CA_FILE]}}); aqui o marcador, o browser nao e aberto"
+      fct_fctuid; REPLY=   # so a origem; valida ja a leitura
+      print -r -- "  sso user:   user do EAP = fctUID, o mesmo do saml_login (origem: $FCTUID_SRC; aqui o marcador); o username do SSO e so informativo; password = tokenid do SSO (nunca mostrado)"
+    fi
+    if (( pass_on )); then
+      print -r -- "  password:   do Keychain no modo real (servico ${CFG[FORTICLIENT_PASS_SERVICE]}, conta $(fct_redact "$(fct_kc_account PASS)")${CFG[FORTICLIENT_PASS_KEYCHAIN]:+, keychain ${CFG[FORTICLIENT_PASS_KEYCHAIN]}}); aqui o marcador, o Keychain nao e lido"
+    fi
+    if (( psk_on )); then
+      print -r -- "  psk:        do Keychain no modo real (servico ${CFG[FORTICLIENT_PSK_SERVICE]}, conta $(fct_kc_account PSK)${CFG[FORTICLIENT_PSK_KEYCHAIN]:+, keychain ${CFG[FORTICLIENT_PSK_KEYCHAIN]}}); aqui vazia, o Keychain nao e lido"
+    else
+      print -r -- "  psk:        nenhuma (FORTICLIENT_PSK_FROM_KEYCHAIN=no)"
+    fi
+  else
+    print -r -- "  corpo:      server (128 bytes); pacote $FCT_DISCONNECT_SIZE bytes (sec. 12.3)"
+  fi
+  print -r -- "  descodif.:  $parsed"
+  print -r -- "  bytes ($(( ${#msg} / 2 )); '*' = linhas de zeros omitidas):"
+  print -rn -- "$msg" | xxd -r -p | xxd -a | sed 's/^/    /'
+  return 0
+}
+
+# Ponto de envio real (0.9.0). A guarda de tamanho repete-se aqui, no ultimo
+# ponto antes do socket, e outra vez dentro do `fct-msg send`, antes do connect.
+# D2: o pacote (com o FORTICLIENT_USER) vai por stdin; o argv do auxiliar so tem
+# o caminho do socket e o timeout. D4: nem o pacote, nem o seu SHA-256 (o user
+# seria adivinhavel), nem o texto da resposta com o user vao para o log.
+# Socket: tem de existir e ser um socket; no caminho por omissao tem de ser do
+# root (o fctctld corre como root): outro dono seria um processo a fazer-se
+# passar pelo FortiClient para apanhar o utilizador.
+# Respostas (0.10.0, sec. 16): no connect o auxiliar fica a ler no mesmo fd ate
+# ao resultado da negociacao (--listen); ver fct_reply_map.
+fct_send_real() {
+  local kind=$1 msg=$2 out rc
+  fct_assert_sendable "$msg" "$kind"
+  [[ -S "$FCT_SOCKET" ]] || die $EX_BACKEND "o socket do FortiClient nao existe ($FCT_SOCKET): o fctctld esta a correr?; nada enviado"
+  if [[ -z "${VPN_CLI_FCT_SOCKET:-}" ]]; then
+    local owner; owner=$(command stat -f %u "$FCT_SOCKET" 2>/dev/null)
+    [[ "$owner" == 0 ]] || die $EX_PERM "o socket $FCT_SOCKET nao e do root (dono: ${owner:-?}); nada enviado"
+  else
+    log INFO "real: socket de teste/override $FCT_SOCKET (sem verificacao de dono)"
+  fi
+  # Connect (0.10.0, sec. 16): o resultado da negociacao chega DEPOIS do ACK, no
+  # mesmo fd; fica-se a ler ate um evento decisivo ou CONNECT_TIMEOUT segundos.
+  local listen=0
+  local -a hold
+  if [[ $kind == connect ]]; then
+    listen=${CFG[CONNECT_TIMEOUT]}; hold=(--hold "$FCT_HOLD_FILE")
+    fct_holder_stop   # resto de uma ligacao anterior: aqui ja nao ha tunel
+  fi
+  local -a sargs=(send --socket "$FCT_SOCKET" --timeout "${CFG[FORTICLIENT_REPLY_TIMEOUT]}" --listen "$listen" $hold)
+  out=$(print -rn -- "$msg" | xxd -r -p | fct_exec "${sargs[@]}"); rc=$?
+  log INFO "real: $kind msgtype=$(fct_msgtype $kind) bytes=$(( ${#msg} / 2 )) rc=$rc $(fct_reply_summary "$out")"
+  local hp; hp=$(fct_json_int holder_pid "$out")
+  if [[ -n "$hp" ]]; then
+    log INFO "real: ligacao de controlo mantida pelo processo $hp"
+  fi
+  case $rc in
+    0) ;;
+    8) die $EX_BACKEND "o fctctld nao esta a escutar em $FCT_SOCKET ($(fct_redact "$(fct_json_str error "$out")")); nada enviado" ;;
+    9) die $EX_PERM "sem permissao para abrir $FCT_SOCKET; nada enviado" ;;
+    *) die $EX_ERROR "envio $kind falhou: $(fct_redact "$(fct_json_str error "$out")${$(fct_json_str reply_status "$out"):+ / resposta: $(fct_json_str reply_status "$out")}")" ;;
+  esac
+  fct_reply_map "$kind" "$out"
+}
+
+# Campos simples do JSON do `fct-msg send` (uma linha, chaves conhecidas).
+fct_json_str() {   # chave json -> valor de "chave":"..." (com \" e \\ desfeitos)
+  local re="\"$1\":\"((\\\\.|[^\"\\\\])*)\""
+  [[ "$2" =~ $re ]] || return 0
+  local v=${match[1]}
+  v=${v//\\\//\/}; v=${v//\\\"/\"}; v=${v//\\\\/\\}
+  print -r -- "$v"
+}
+fct_json_int() {   # chave json -> inteiro de "chave":N
+  local re="\"$1\":(-?[0-9]+)"
+  [[ "$2" =~ $re ]] && print -r -- "${match[1]}"
+}
+fct_redact() {     # tira o FORTICLIENT_USER e a PSK de um texto (D4; PSK: 0.12.1)
+  # 0.12.2: o valor entra no padrao SEM (b). Sem GLOB_SUBST, ${var} num padrao ja
+  # e literal; o (b) acrescentava barras e uma PSK com [ ] * ? ( ) | ^ ~ # < > \
+  # deixava de casar e saia em claro (achado do qa).
+  # Sem distinguir maiusculas, e tambem a parte local de um email (sec. 15.2:
+  # o fctctld pode ecoar o utilizador noutro formato).
+  local t=$1 u=${CFG[FORTICLIENT_USER]}
+  local sv
+  for sv in "${FCT_SECRETS[@]}"; do [[ -n "$sv" ]] && t=${t//(#i)${sv}/$FCT_REDACTED}; done
+  [[ -n "$u" ]] || { print -r -- "$t"; return }
+  t=${t//(#i)${u}/$FCT_REDACTED}
+  local l=${u%%@*}
+  [[ "$l" != "$u" ]] && (( ${#l} >= 3 )) && t=${t//(#i)${l}/$FCT_REDACTED}
+  print -r -- "$t"
+}
+# Resumo para o log: so tamanhos, tipos e codigo (o texto so via info, sem o user).
+fct_reply_summary() {
+  local j=$1
+  if [[ "$j" == *'"reply":null'* ]]; then
+    print -r -- "resposta: nenhuma ($(fct_json_str reply_status "$j"))"
+  elif [[ "$j" == *'"reply":{'* ]]; then
+    local code; code=$(fct_json_int code "$j")
+    print -r -- "resposta: length=$(fct_json_int length "$j") msgtype=$(fct_json_int msgtype "${j#*\"reply\":}") ${code:+code=$code}${${(M)j:#*\"text\":*}:+texto=sim} respostas=$(fct_json_int replies "$j") eventos=$(fct_json_str events "$j") fim=$(fct_json_str reply_status "$j")"
+  fi
+}
+
+# Interpretacao das respostas do fctctld. O auxiliar devolve a 1.a mensagem
+# (reply) e a ultima (final_*), que e a decisiva quando a houver.
+# msgtype 6 (struct de resposta do ipsec_control, sec. 16.1), pelo code:
+#   1 aceite, a negociar   -> NAO e sucesso; sem mais eventos, o estado local
+#                             decide (tunel na faixa = 0; nada ate ao timeout = 5)
+#   8 p1up                 -> Phase 1 estabelecida; o auxiliar NAO fecha o fd por
+#                             isso (so em eof/falha/prazo); o estado local confirma
+#   4 p1down               -> $EX_ERROR com a razao (redigida, D4)
+#   6 racoon_error         -> $EX_ERROR com a razao (redigida, D4)
+#   3 terminada            -> o fctctld terminou a ligacao (clear_ipsec_conn, sec. 19),
+#                             motivo no 2.o int32, sem texto: 0 a pedido, -104
+#                             Phase 1 em baixo/timeout de 123 s, -112 endereco
+#                             interno invalido, -105 servidor nao resolvido (sec. 16.1).
+#                             connect: $EX_ERROR; disconnect: o estado local decide
+# Outro msgtype (interpretacao da 0.9.0, provisoria):
+#   sem resposta (fechou ou timeout)  -> segue; o estado local decide (0)
+#   codigo >= 0                        -> aceite (0)
+#   codigo -15 no connect              -> o fctctld pediu credenciais: $EX_CONFIG
+#   outro codigo < 0 no connect        -> $EX_ERROR
+#   codigo < 0 no disconnect           -> aviso; o estado local decide
+#   texto de erro (failed, error, can not, cannot, invalid, must, not )
+#                                      -> $EX_ERROR com o texto (sem o user)
+#   outro texto                        -> mostrado; o estado local decide
+fct_reply_map() {
+  local kind=$1 j=$2 code text event reason mtype
+  if [[ "$j" == *'"reply":null'* ]]; then
+    if [[ $kind == disconnect ]]; then   # normal: ao vivo o fctctld desliga sem responder (o motivo fica no log)
+      info "pedido para desligar entregue ao FortiClient; a confirmar"
+    else
+      info "pedido $kind entregue ao fctctld (sem resposta: $(fct_json_str reply_status "$j"))"
+    fi
+    return 0
+  fi
+  code=$(fct_json_int final_code "$j")
+  mtype=$(fct_json_int final_msgtype "$j")
+  event=$(fct_json_str final_event "$j")
+  text=$(fct_redact "$(fct_json_str final_text "$j")")
+  if [[ "$mtype" == 6 && -n "$event" && "$event" != desconhecido ]]; then
+    reason=$(fct_redact "$(fct_json_str final_reason "$j")")
+    case $event in
+      aceite)
+        info "pedido $kind aceite pelo fctctld (codigo 1: a negociar); sem resultado da negociacao ($(fct_json_str reply_status "$j")); a confirmar pelo estado local"
+        return 0 ;;
+      p1up)
+        info "fctctld: Phase 1 estabelecida (p1up, codigo 8); ligacao de controlo mantida ate $(fct_json_str reply_status "$j"); a confirmar o tunel"
+        return 0 ;;
+      p2up)
+        info "fctctld: tunel estabelecido (codigo 2)"
+        return 0 ;;
+      p1down)
+        log INFO "real: p1down razao: ${reason:-(sem texto)}"
+        die $EX_ERROR "a negociacao IKE falhou: Phase 1 em baixo (p1down, codigo 4${$(fct_json_int final_detail "$j"):+, detalhe $(fct_json_int final_detail "$j")}): ${reason:-sem razao no corpo}" ;;
+      racoon_error)
+        log INFO "real: racoon_error razao: ${reason:-(sem texto)}"
+        die $EX_ERROR "o racoon/iked reportou um erro (codigo 6): ${reason:-sem razao no corpo}" ;;
+      terminada)
+        local why=$(fct_json_int final_detail "$j") txt
+        case $why in
+          0)    txt="desligada a pedido" ;;
+          -104) txt="Phase 1 em baixo ou sem resposta em 123 s (temporizador do fctctld)" ;;
+          -112) txt="endereco interno invalido" ;;
+          -105) txt="o servidor nao foi resolvido" ;;
+          *)    txt="motivo desconhecido" ;;
+        esac
+        if [[ $kind == disconnect ]]; then
+          info "o fctctld terminou a ligacao (codigo 3, motivo ${why:-?}: $txt)"
+          return 0
+        fi
+        die $EX_ERROR "o fctctld terminou a ligacao (codigo 3, motivo ${why:-?}: $txt)" ;;
+    esac
+  fi
+  if [[ -n "$code" ]]; then
+    if (( code >= 0 )); then
+      info "pedido $kind aceite pelo fctctld (codigo $code)"
+      return 0
+    fi
+    if [[ $kind == disconnect ]]; then
+      info "aviso: o fctctld respondeu $code ao disconnect (sem sessao registada?)"
+      return 0
+    fi
+    (( code == -15 )) && die $EX_CONFIG "o fctctld pediu credenciais (codigo -15): com FORTICLIENT_XAUTH=yes confirme FORTICLIENT_USER, ou experimente FORTICLIENT_XAUTH=no"
+    die $EX_ERROR "o fctctld recusou o $kind (codigo $code)"
+  fi
+  if [[ -n "$text" ]]; then
+    local pat='*(fail|error|can not|cannot|invalid|must|not )*'
+    if [[ "${(L)text}" == $~pat ]]; then
+      die $EX_ERROR "o fctctld recusou o $kind: $text"
+    fi
+    info "o fctctld respondeu ao $kind: $text"
+    return 0
+  fi
+  info "pedido $kind entregue ao fctctld (resposta sem corpo)"
+  return 0
+}
+
+# vpn fcprofile [show|apply]: gera o plist do perfil para `fcconfig -o importvpn`
+# (re-fctctld.md sec. 8). NAO confundir com `vpn profile ...`, que gere os perfis
+# nomeados do vpn-cli (ver cmd_profile). Renomeado de `profile` na 0.16.0.
+be_forticlient_cmd_fcprofile() {
+  local sub=${1:-show}; (( $# )) && shift
+  no_args "$@"
+  case $sub in
+    show)
+      # TODO(security): estrutura de topo exata do plist do importvpn (um perfil
+      #   sozinho ou o export completo como molde?) e nomes finais das chaves.
+      # TODO(real): preshared_key/password viriam do Keychain no momento do
+      #   import e o ficheiro temporario seria apagado logo a seguir. Aqui: omitidos.
+      # D4: o utilizador e sensivel; aqui so aparece redigido. O plist real so
+      #   existiria num ficheiro temporario 600 entregue ao fcconfig.
+      local saml=$([[ ${CFG[FORTICLIENT_SAML]} == yes ]] && print true || print false)
+      local ext=$([[ ${CFG[FORTICLIENT_EXTERNAL_BROWSER]} == yes ]] && print true || print false)
+      local json="{\"_todo\":\"estrutura de topo por confirmar (security); segredos omitidos\",\"vpnname\":\"${CFG[FORTICLIENT_VPNNAME]}\",\"server\":\"${CFG[FORTICLIENT_SERVER]}\",\"user\":\"${CFG[FORTICLIENT_USER]:+$FCT_REDACTED}\",\"ike_settings\":{\"ike_version\":2,\"sso_enabled\":$saml,\"ike_saml_port\":${CFG[FORTICLIENT_SAML_PORT]},\"use_external_browser\":$ext,\"mode_cfg_enabled\":true}}"
+      print -r -- "$json" | plutil -convert xml1 -o - - || die $EX_ERROR "plutil falhou a gerar o plist"
+      log INFO "profile show: plist gerado para ${CFG[FORTICLIENT_VPNNAME]} (sem segredos)"
+      ;;
+    apply)
+      die $EX_PERM "aplicar o perfil (fcconfig -o importvpn) nao esta autorizado nesta fase; use 'vpn fcprofile show'"
+      ;;
+    *) die $EX_USAGE "fcprofile: subcomando desconhecido: $sub (show | apply)" ;;
+  esac
+}
+
+# =============================================================================
+# Perfis nomeados (0.16.0)
+# -----------------------------------------------------------------------------
+# Cada perfil e um ficheiro de configuracao (mesmo formato CHAVE=valor) em
+# $PROFILE_DIR/<nome>. O perfil ativo fica em $ACTIVE_FILE (so o nome). O config
+# unico legado ($LEGACY_CONFIG) continua a funcionar: resolve_config_file cai nele
+# quando nao ha -p nem perfil ativo. Os segredos nunca entram no perfil: ficam no
+# Keychain, isolados pela conta (por omissao o NOME do perfil, unico por
+# construcao; ver fct_kc_account e README).
+# =============================================================================
+typeset -g CHECK_ERR=""
+
+# Nome de perfil valido: letras, digitos e . _ -, ate 64 caracteres, nunca '.'/'..'.
+profile_name_ok() {
+  [[ "$1" == [A-Za-z0-9._-]## && "$1" != . && "$1" != .. ]] && (( ${#1} <= 64 ))
+}
+
+# Le o nome do perfil ativo para o stdout (vazio se nao houver ou for invalido).
+read_active_profile() {
+  [[ -f "$ACTIVE_FILE" && -r "$ACTIVE_FILE" ]] || return 0
+  local a; IFS= read -r a < "$ACTIVE_FILE" 2>/dev/null || return 0
+  a="${a%$'\r'}"; a="${a##[[:space:]]#}"; a="${a%%[[:space:]]#}"
+  profile_name_ok "$a" || return 0
+  print -r -- "$a"
+}
+
+# Decide que ficheiro de configuracao carregar e poe-o em CONFIG_FILE.
+# Prioridade: VPN_CLI_CONFIG (exato) > -p/--profile > perfil ativo > config legado.
+resolve_config_file() {
+  PROFILE_NAME=""   # sem perfil (config legado/exato): o Keychain usa o VPNNAME, como antes
+  if [[ -n "${VPN_CLI_CONFIG:-}" ]]; then
+    CONFIG_FILE="$VPN_CLI_CONFIG"; return 0
+  fi
+  if [[ -n "$SELECTED_PROFILE" ]]; then
+    profile_name_ok "$SELECTED_PROFILE" \
+      || die $EX_USAGE "nome de perfil invalido: '$SELECTED_PROFILE' (letras, digitos e . _ -, ate 64, nao '.'/'..')"
+    CONFIG_FILE="$PROFILE_DIR/$SELECTED_PROFILE"
+    [[ -f "$CONFIG_FILE" ]] \
+      || die $EX_CONFIG "perfil '$SELECTED_PROFILE' nao existe (veja 'vpn profile list'; crie com 'vpn profile create $SELECTED_PROFILE')"
+    PROFILE_NAME="$SELECTED_PROFILE"
+    return 0
+  fi
+  local active; active=$(read_active_profile)
+  if [[ -n "$active" ]]; then
+    CONFIG_FILE="$PROFILE_DIR/$active"
+    [[ -f "$CONFIG_FILE" ]] \
+      || die $EX_CONFIG "perfil ativo '$active' nao existe (corrija com 'vpn profile use <nome>' ou 'vpn profile list')"
+    PROFILE_NAME="$active"
+    return 0
+  fi
+  if [[ -f "$LEGACY_CONFIG" ]]; then
+    CONFIG_FILE="$LEGACY_CONFIG"; return 0
+  fi
+  die $EX_CONFIG "configuracao nao encontrada: crie um perfil com 'vpn profile create <nome>' (ou copie config.example para $LEGACY_CONFIG)"
+}
+
+ensure_profile_dir() {
+  [[ -d "$VPN_CLI_HOME" ]] || mkdir -p -m 700 -- "$VPN_CLI_HOME" || die $EX_CONFIG "nao consegui criar $VPN_CLI_HOME"
+  [[ -d "$PROFILE_DIR" ]]  || mkdir -p -m 700 -- "$PROFILE_DIR"  || die $EX_CONFIG "nao consegui criar $PROFILE_DIR"
+}
+
+# Escreve $2 em $1 com modo 600 (via ficheiro temporario + rename atomico).
+write_secure() {
+  local pf=$1 content=$2 tmp="$1.tmp.$$"
+  ( umask 077; print -rn -- "$content" > "$tmp" ) || die $EX_CONFIG "nao consegui escrever $tmp"
+  chmod 600 -- "$tmp" 2>/dev/null
+  mv -f -- "$tmp" "$pf" || { command rm -f -- "$tmp"; die $EX_CONFIG "nao consegui gravar $pf" }
+}
+
+# Molde de um perfil: TODAS as chaves (comuns + do backend escolhido) com os
+# valores por omissao. Gerado a partir de CFG (fonte unica), por isso tem sempre
+# 100% das chaves que config.example documenta para esse backend.
+profile_scaffold() {
+  local be="${1:-forticlient}" k b skip
+  print -r -- "# Perfil vpn-cli (0.16.0). Formato CHAVE=valor, uma por linha; nunca e executado."
+  print -r -- "# Segredos (PSK, password) NAO vao aqui: ficam no Keychain (ver README)."
+  print -r -- "# Edite com 'vpn profile edit <nome>' ou 'vpn profile edit <nome> CHAVE=valor ...'."
+  print -r -- "BACKEND=$be"
+  for k in ${(ko)CFG}; do
+    [[ "$k" == BACKEND ]] && continue
+    skip=0
+    for b in $BACKENDS; do [[ "$b" != "$be" && "$k" == ${(U)b}_* ]] && { skip=1; break } done
+    (( skip )) && continue
+    print -r -- "$k=${CFG[$k]}"
+  done
+}
+
+# Valida uma chave de configuracao (mesmas regras de load_config). die em erro.
+validate_kv() {
+  local key=$1
+  [[ "$key" == [A-Z_][A-Z0-9_]# ]] || die $EX_USAGE "nome de chave invalido: '$key' (maiusculas, digitos e _)"
+  if [[ "${(U)key}" == *(PASS|SECRET|PSK|TOKEN|KEY|OTP|COOKIE)* && ${CFG_KEYCHAIN_REF_KEYS[(Ie)$key]} == 0 ]]; then
+    die $EX_USAGE "chave '$key' parece um segredo; segredos ficam no Keychain, nunca num perfil"
+  fi
+  (( ${ALLOWED_KEYS[(Ie)$key]} )) || die $EX_USAGE "chave desconhecida: '$key'"
+}
+
+# Recolhe pares CHAVE=valor dos argumentos para KV_OVERRIDES, validando cada um.
+typeset -ga KV_OVERRIDES=()
+collect_overrides() {
+  KV_OVERRIDES=()
+  local a key
+  for a in "$@"; do
+    [[ "$a" == *=* ]] || die $EX_USAGE "esperado CHAVE=valor, obtido: '$a'"
+    key="${a%%=*}"
+    validate_kv "$key"
+    KV_OVERRIDES+=("$a")
+  done
+}
+
+# Aplica KV_OVERRIDES sobre o conteudo base ($1): substitui a linha de cada chave
+# se existir, senao acrescenta no fim. Comentarios e ordem sao preservados.
+build_profile_content() {
+  local base=$1 line key out=""
+  local -A set_keys done_keys
+  local ov
+  for ov in "${KV_OVERRIDES[@]}"; do set_keys[${ov%%=*}]="${ov#*=}"; done
+  for line in "${(@f)base}"; do
+    if [[ "$line" == [A-Z_]##=* ]]; then
+      key="${line%%=*}"
+      if (( ${+set_keys[$key]} )); then
+        out+="$key=${set_keys[$key]}"$'\n'; done_keys[$key]=1; continue
+      fi
+    fi
+    out+="$line"$'\n'
+  done
+  for key in ${(k)set_keys}; do
+    (( ${+done_keys[$key]} )) && continue
+    out+="$key=${set_keys[$key]}"$'\n'
+  done
+  print -rn -- "$out"
+}
+
+# Valida um ficheiro de perfil num subshell (nao mexe no CFG global). 0 = valido;
+# senao o motivo fica em CHECK_ERR.
+check_profile_valid() {
+  CHECK_ERR=$( CONFIG_FILE=$1 load_config 2>&1 1>/dev/null )
+}
+
+# Impressao da configuracao efetiva (partilhada por `config` e `profile show`).
+print_config_effective() {
+  print -r -- "# ficheiro: $CONFIG_FILE (valido)"
+  local k b
+  for k in ${(ko)CFG}; do
+    for b in $BACKENDS; do
+      [[ "$b" != "${CFG[BACKEND]}" && "$k" == ${(U)b}_* ]] && continue 2
+    done
+    if (( ${SENSITIVE_KEYS[(Ie)$k]} )) && [[ -n "${CFG[$k]}" ]]; then
+      print -r -- "$k=$FCT_REDACTED"   # D4: nunca em claro
+    else
+      print -r -- "$k=${CFG[$k]}"
+    fi
+  done
+}
+
+# vpn profile <sub>: gestao dos perfis nomeados.
+cmd_profile() {
+  local sub="${1:-list}"; (( $# )) && shift
+  case "$sub" in
+    list|ls)             profile_list "$@" ;;
+    create|add|new)      profile_create "$@" ;;
+    edit|set)            profile_edit "$@" ;;
+    use|select|switch)   profile_use "$@" ;;
+    rm|remove|delete|del) profile_rm "$@" ;;
+    show)                profile_show "$@" ;;
+    current|active)      profile_current "$@" ;;
+    migrate)             profile_migrate "$@" ;;
+    *) die $EX_USAGE "profile: subcomando desconhecido: $sub (create|edit|list|use|rm|show|current|migrate)" ;;
+  esac
+}
+
+profile_list() {
+  no_args "$@"
+  local active; active=$(read_active_profile)
+  local -a profs
+  [[ -d "$PROFILE_DIR" ]] && profs=($PROFILE_DIR/*(N:t))
+  if (( ! ${#profs} )); then
+    if [[ -f "$LEGACY_CONFIG" ]]; then
+      print -r -- "Nenhum perfil nomeado. A usar o config legado: $LEGACY_CONFIG"
+      print -r -- "Migre com 'vpn profile migrate' (passa a perfil 'default')."
+    else
+      print -r -- "Nenhum perfil. Crie com 'vpn profile create <nome>'."
+    fi
+    return $EX_OK
+  fi
+  local p mark be srv
+  print -r -- "PERFIS (* = ativo):"
+  for p in ${(o)profs}; do
+    mark=" "; [[ "$p" == "$active" ]] && mark="*"
+    be=$(grep -E '^[[:space:]]*BACKEND=' "$PROFILE_DIR/$p" 2>/dev/null | tail -n1 | sed 's/^[^=]*=//;s/^["'\'']//;s/["'\'']$//')
+    case "$be" in
+      forticlient) srv=$(grep -E '^[[:space:]]*FORTICLIENT_SERVER=' "$PROFILE_DIR/$p" 2>/dev/null | tail -n1 | sed 's/^[^=]*=//') ;;
+      scutil)      srv=$(grep -E '^[[:space:]]*SCUTIL_SERVICE=' "$PROFILE_DIR/$p" 2>/dev/null | tail -n1 | sed 's/^[^=]*=//;s/^["'\'']//;s/["'\'']$//') ;;
+      *)           srv="" ;;
+    esac
+    printf '%s %-20s %-12s %s\n' "$mark" "$p" "${be:-?}" "$srv"
+  done
+  [[ -n "$active" && ! -f "$PROFILE_DIR/$active" ]] && warn "perfil ativo '$active' nao existe (corrija com 'vpn profile use <nome>')"
+  return $EX_OK
+}
+
+profile_create() {
+  local backend=forticlient use_now=0
+  local -a rest
+  while (( $# )); do
+    case "$1" in
+      --backend)   (( $# >= 2 )) || die $EX_USAGE "profile create: --backend precisa de um valor"; backend=$2; shift ;;
+      --backend=*) backend="${1#*=}" ;;
+      --use)       use_now=1 ;;
+      -*)          die $EX_USAGE "profile create: opcao desconhecida: $1" ;;
+      *)           rest+=("$1") ;;
+    esac
+    shift
+  done
+  (( ${#rest} )) || die $EX_USAGE "profile create: falta o nome (uso: vpn profile create <nome> [--backend b] [--use] [CHAVE=valor ...])"
+  local name="${rest[1]}"; rest=("${rest[@]:1}")
+  profile_name_ok "$name" || die $EX_USAGE "nome de perfil invalido: '$name' (letras, digitos e . _ -, ate 64, nao '.'/'..')"
+  (( ${BACKENDS[(Ie)$backend]} )) || die $EX_USAGE "backend invalido: '$backend' (${(j:, :)BACKENDS})"
+  ensure_profile_dir
+  local pf="$PROFILE_DIR/$name"
+  [[ -e "$pf" ]] && die $EX_USAGE "perfil '$name' ja existe (use 'vpn profile edit $name')"
+  collect_overrides "${rest[@]}"
+  local content; content=$(build_profile_content "$(profile_scaffold "$backend")")
+  write_secure "$pf" "$content"
+  info "perfil '$name' criado em $pf (backend $backend)"
+  local active; active=$(read_active_profile)
+  if (( use_now )) || [[ -z "$active" ]]; then
+    write_secure "$ACTIVE_FILE" "$name"$'\n'
+    info "perfil ativo agora: '$name'"
+  else
+    info "ativo continua '$active'; use 'vpn profile use $name' para trocar"
+  fi
+  if ! check_profile_valid "$pf"; then
+    warn "perfil incompleto: ${CHECK_ERR#vpn: }; complete com 'vpn profile edit $name CHAVE=valor ...'"
+  fi
+  return $EX_OK
+}
+
+profile_edit() {
+  (( $# )) || die $EX_USAGE "profile edit: falta o nome do perfil"
+  local name=$1; shift
+  profile_name_ok "$name" || die $EX_USAGE "nome de perfil invalido: '$name'"
+  local pf="$PROFILE_DIR/$name"
+  [[ -f "$pf" ]] || die $EX_CONFIG "perfil '$name' nao existe (crie com 'vpn profile create $name')"
+  if (( $# )); then
+    collect_overrides "$@"
+    local content; content=$(build_profile_content "$(<"$pf")")
+    write_secure "$pf" "$content"
+    info "perfil '$name' atualizado (${#KV_OVERRIDES} chave(s))"
+  else
+    local ed="${VPN_CLI_EDITOR:-${VISUAL:-${EDITOR:-}}}"
+    [[ -n "$ed" ]] || die $EX_USAGE "nenhum editor definido (\$EDITOR/\$VISUAL); ou passe chaves: vpn profile edit $name CHAVE=valor ..."
+    "${(z)ed}" "$pf" || die $EX_ERROR "o editor saiu com erro; $pf nao foi validado"
+    chmod 600 -- "$pf" 2>/dev/null
+  fi
+  check_profile_valid "$pf" || warn "perfil '$name' com configuracao invalida: ${CHECK_ERR#vpn: }"
+  return $EX_OK
+}
+
+profile_use() {
+  (( $# )) || die $EX_USAGE "profile use: falta o nome do perfil"
+  local name=$1; shift; no_args "$@"
+  profile_name_ok "$name" || die $EX_USAGE "nome de perfil invalido: '$name'"
+  [[ -f "$PROFILE_DIR/$name" ]] || die $EX_CONFIG "perfil '$name' nao existe (veja 'vpn profile list')"
+  ensure_profile_dir
+  write_secure "$ACTIVE_FILE" "$name"$'\n'
+  info "perfil ativo: '$name'"
+  return $EX_OK
+}
+
+profile_current() {
+  no_args "$@"
+  local active; active=$(read_active_profile)
+  if [[ -n "$active" ]]; then
+    print -r -- "$active"
+  elif [[ -f "$LEGACY_CONFIG" ]]; then
+    print -r -- "(nenhum perfil ativo; a usar o config legado $LEGACY_CONFIG)"
+  else
+    print -r -- "(nenhum perfil)"
+  fi
+  return $EX_OK
+}
+
+profile_show() {
+  local name=""
+  if (( $# )) && [[ "$1" != -* ]]; then name=$1; shift; fi
+  no_args "$@"
+  if [[ -n "$name" ]]; then
+    profile_name_ok "$name" || die $EX_USAGE "nome de perfil invalido: '$name'"
+    CONFIG_FILE="$PROFILE_DIR/$name"
+    [[ -f "$CONFIG_FILE" ]] || die $EX_CONFIG "perfil '$name' nao existe (veja 'vpn profile list')"
+    PROFILE_NAME="$name"
+  fi
+  load_config
+  print_config_effective
+  return $EX_OK
+}
+
+profile_rm() {
+  local force=0 name=""
+  while (( $# )); do
+    case "$1" in
+      -f|--force) force=1 ;;
+      -*)         die $EX_USAGE "profile rm: opcao desconhecida: $1" ;;
+      *)          [[ -z "$name" ]] && name=$1 || die $EX_USAGE "profile rm: argumento a mais: $1" ;;
+    esac
+    shift
+  done
+  [[ -n "$name" ]] || die $EX_USAGE "profile rm: falta o nome do perfil"
+  profile_name_ok "$name" || die $EX_USAGE "nome de perfil invalido: '$name'"
+  local pf="$PROFILE_DIR/$name"
+  [[ -f "$pf" ]] || die $EX_CONFIG "perfil '$name' nao existe"
+  if (( ! force )); then
+    if [[ -t 0 ]]; then
+      print -n "Apagar o perfil '$name'? [s/N] "
+      local ans; IFS= read -r ans
+      [[ "$ans" == (s|S|y|Y)* ]] || { info "cancelado"; return $EX_OK }
+    else
+      die $EX_USAGE "profile rm: '$name' nao apagado; repita com -f para confirmar (sem terminal interativo)"
+    fi
+  fi
+  local vpnname acct_ex psk_ex pass_ex
+  vpnname=$(grep -E '^[[:space:]]*FORTICLIENT_VPNNAME=' "$pf" 2>/dev/null | tail -n1 | sed 's/^[^=]*=//')
+  psk_ex=$(grep -E '^[[:space:]]*FORTICLIENT_PSK_ACCOUNT=' "$pf" 2>/dev/null | tail -n1 | sed 's/^[^=]*=//')
+  pass_ex=$(grep -E '^[[:space:]]*FORTICLIENT_PASS_ACCOUNT=' "$pf" 2>/dev/null | tail -n1 | sed 's/^[^=]*=//')
+  command rm -f -- "$pf"
+  info "perfil '$name' apagado"
+  local active; active=$(read_active_profile)
+  if [[ "$active" == "$name" ]]; then
+    command rm -f -- "$ACTIVE_FILE"
+    warn "era o perfil ativo; nenhum perfil ativo agora (defina com 'vpn profile use <nome>')"
+  fi
+  # 0.16.1: a conta por omissao e o NOME do perfil; antes era o VPNNAME. Mostra a
+  # conta efetiva (explicita se definida, senao o nome) e, se diferir, a antiga.
+  print -r -- "Nota: os segredos no Keychain nao sao apagados. Para remover (se este perfil os usava):"
+  print -r -- "  security delete-generic-password -s ${CFG[FORTICLIENT_PSK_SERVICE]} -a ${psk_ex:-$name}"
+  print -r -- "  security delete-generic-password -s ${CFG[FORTICLIENT_PASS_SERVICE]} -a ${pass_ex:-$name}"
+  [[ -n "$vpnname" && "$vpnname" != "$name" ]] \
+    && print -r -- "  (se foram gravados antes de 0.16.1, a conta era o VPNNAME: -a $vpnname)"
+  return $EX_OK
+}
+
+profile_migrate() {
+  no_args "$@"
+  [[ -f "$LEGACY_CONFIG" ]] || die $EX_CONFIG "nada a migrar: $LEGACY_CONFIG nao existe"
+  ensure_profile_dir
+  local dest="$PROFILE_DIR/default"
+  [[ -e "$dest" ]] && die $EX_USAGE "o perfil 'default' ja existe; mova ou apague $LEGACY_CONFIG a mao"
+  cp -p -- "$LEGACY_CONFIG" "$dest" || die $EX_CONFIG "nao consegui copiar para $dest"
+  chmod 600 -- "$dest" 2>/dev/null
+  command rm -f -- "$LEGACY_CONFIG"
+  write_secure "$ACTIVE_FILE" "default"$'\n'
+  info "migrado: $LEGACY_CONFIG -> $dest; perfil ativo: 'default'"
+  return $EX_OK
+}
+
+# --- Utilitarios -------------------------------------------------------------
+_ts() { date -u +%Y-%m-%dT%H:%M:%SZ }
+
+# Rede de seguranca (0.12.1/0.13.0): os segredos lidos (FCT_SECRETS: PSK e
+# password) nunca saem em claro em nenhuma linha de log nem de ecra, mesmo que
+# um texto escape ao fct_redact.
+psk_scrub() {
+  local m=$1 sv
+  for sv in "${FCT_SECRETS[@]}"; do [[ -n "$sv" ]] && m=${m//(#i)${sv}/<REDIGIDO>}; done
+  print -r -- "$m"
+}
+log() {
+  local level=$1; shift
+  local line="$(_ts) [$level] [${CMD:-?}] $*"
+  (( ${#FCT_SECRETS} )) && line=$(psk_scrub "$line")
+  if [[ -n "$LOG_FILE" ]]; then
+    mkdir -p -- "${LOG_FILE:h}" 2>/dev/null
+    print -r -- "$line" >>| "$LOG_FILE" 2>/dev/null
+  fi
+}
+info() { log INFO "$*"; (( QUIET )) || psk_scrub "$*" }
+warn() { log WARN "$*"; print -ru2 -- "vpn: aviso: $(psk_scrub "$*")" }
+die()  { local code=$1; shift; log ERROR "(exit $code) $*"; print -ru2 -- "vpn: $(psk_scrub "$*")"; exit $code }
+
+is_uint() { [[ "$1" == <-> ]] }
+no_args() { (( $# == 0 )) || die $EX_USAGE "$CMD: argumento inesperado: $1" }
+
+# Corre um comando com timeout em segundos (sem coreutils). Devolve 124 em timeout.
+run_with_timeout() {
+  local secs=$1; shift
+  "$@" &
+  local pid=$!
+  local waited=0
+  while kill -0 $pid 2>/dev/null; do
+    if (( waited >= secs * 10 )); then
+      kill -TERM $pid 2>/dev/null
+      wait $pid 2>/dev/null
+      return 124
+    fi
+    sleep 0.1
+    (( waited++ ))
+  done
+  wait $pid
+}
+
+ip2int() { local -a o; o=(${(s:.:)1}); print $(( (o[1] << 24) + (o[2] << 16) + (o[3] << 8) + o[4] )) }
+int2ip() { print "$(( ($1 >> 24) & 255 )).$(( ($1 >> 16) & 255 )).$(( ($1 >> 8) & 255 )).$(( $1 & 255 ))" }
+
+# --- Configuracao -----------------------------------------------------------
+# Le CHAVE=valor linha a linha. Nunca faz `source`: o ficheiro nao executa codigo.
+# As mensagens de erro citam so o numero da linha: o conteudo pode ser um segredo.
+load_config() {
+  [[ -n "$CONFIG_FILE" ]] || resolve_config_file
+  [[ -e "$CONFIG_FILE" ]] || die $EX_CONFIG "configuracao nao encontrada: $CONFIG_FILE (ver config.example)"
+  [[ -f "$CONFIG_FILE" && -r "$CONFIG_FILE" ]] || die $EX_CONFIG "configuracao ilegivel: $CONFIG_FILE"
+
+  local meta perms owner
+  # -L: segue links, para avaliar o ficheiro que e realmente lido.
+  meta=$(stat -L -f '%Lp %u' -- "$CONFIG_FILE" 2>/dev/null) || die $EX_CONFIG "nao consigo ler as permissoes de $CONFIG_FILE"
+  perms=${meta% *}; owner=${meta#* }
+  if (( owner != UID && owner != 0 )); then
+    die $EX_CONFIG "$CONFIG_FILE pertence a outro utilizador (uid $owner)"
+  fi
+  if (( (8#$perms & 8#022) != 0 )); then
+    die $EX_CONFIG "$CONFIG_FILE tem escrita para grupo/outros (modo $perms); corre: chmod 600 \"$CONFIG_FILE\""
+  fi
+
+  local line key value n=0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    (( n++ ))
+    line="${line%$'\r'}"
+    line="${line##[[:space:]]#}"; line="${line%%[[:space:]]#}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    [[ "$line" == *=* ]] || die $EX_CONFIG "$CONFIG_FILE:$n: linha invalida (esperado CHAVE=valor)"
+    key="${line%%=*}"; value="${line#*=}"
+    key="${key%%[[:space:]]#}"; value="${value##[[:space:]]#}"
+    # Excecao (0.12.0): as chaves que so DIZEM onde esta a PSK no Keychain (nunca
+    # o valor; validadas como yes/no, nome ou caminho em be_forticlient_validate).
+    if [[ "${(U)key}" == *(PASS|SECRET|PSK|TOKEN|KEY|OTP|COOKIE)* && ${CFG_KEYCHAIN_REF_KEYS[(Ie)$key]} == 0 ]]; then
+      die $EX_CONFIG "$CONFIG_FILE:$n: chave com aspeto de segredo; segredos ficam no Keychain, nunca neste ficheiro (remova a linha)"
+    fi
+    [[ "$key" == [A-Z_][A-Z0-9_]# ]] || die $EX_CONFIG "$CONFIG_FILE:$n: nome de chave invalido (maiusculas, digitos e _)"
+    if [[ "$value" == \"*\" || "$value" == \'*\' ]]; then
+      value="${value[2,-2]}"
+    fi
+    (( ${DEPRECATED_KEYS[(Ie)$key]} )) && { CFG_DEPRECATED+=("$key"); continue }
+    (( ${ALLOWED_KEYS[(Ie)$key]} )) || die $EX_CONFIG "$CONFIG_FILE:$n: chave desconhecida: $key"
+    CFG[$key]="$value"
+  done < "$CONFIG_FILE"
+
+  validate_config
+}
+
+validate_config() {
+  local b="${CFG[BACKEND]}"
+  [[ -n "$b" ]] || die $EX_CONFIG "BACKEND nao definido (${(j:, :)BACKENDS})"
+  (( ${BACKENDS[(Ie)$b]} )) || die $EX_CONFIG "BACKEND invalido (${(j:, :)BACKENDS})"
+  local op
+  for op in $BE_REQUIRED; do
+    (( $+functions[be_${b}_$op] )) || die $EX_CONFIG "backend '$b' incompleto: falta be_${b}_$op"
+  done
+
+  local k
+  for k in CONNECT_TIMEOUT DISCONNECT_TIMEOUT DNS_TIMEOUT; do
+    is_uint "${CFG[$k]}" && (( CFG[$k] >= 1 && CFG[$k] <= 900 )) \
+      || die $EX_CONFIG "$k tem de ser um inteiro entre 1 e 900"
+  done
+
+  if [[ -n "${CFG[CHECK_ROUTE]}" ]]; then
+    [[ "${CFG[CHECK_ROUTE]}" == <0-255>.<0-255>.<0-255>.<0-255>/<0-32> ]] \
+      || die $EX_CONFIG "CHECK_ROUTE invalido (esperado a.b.c.d/nn): '${CFG[CHECK_ROUTE]}'"
+    if [[ -z "${CFG[ROUTE_PROBE_IP]}" ]]; then
+      # Por omissao: primeiro endereco util da rede (rede + 1); em /31 e /32, o proprio endereco.
+      local net="${CFG[CHECK_ROUTE]%/*}" len="${CFG[CHECK_ROUTE]#*/}"
+      local mask=$(( len == 0 ? 0 : (0xFFFFFFFF << (32 - len)) & 0xFFFFFFFF ))
+      if (( len >= 31 )); then
+        CFG[ROUTE_PROBE_IP]=$(int2ip $(ip2int "$net"))
+      else
+        CFG[ROUTE_PROBE_IP]=$(int2ip $(( ($(ip2int "$net") & mask) + 1 )))
+      fi
+    fi
+  fi
+  if [[ -n "${CFG[ROUTE_PROBE_IP]}" ]]; then
+    [[ "${CFG[ROUTE_PROBE_IP]}" == <0-255>.<0-255>.<0-255>.<0-255> ]] \
+      || die $EX_CONFIG "ROUTE_PROBE_IP invalido: '${CFG[ROUTE_PROBE_IP]}'"
+  fi
+  if [[ -n "${CFG[DNS_TEST_NAME]}" ]]; then
+    [[ "${CFG[DNS_TEST_NAME]}" == [A-Za-z0-9]([A-Za-z0-9.-]#[A-Za-z0-9])# ]] \
+      || die $EX_CONFIG "DNS_TEST_NAME invalido: '${CFG[DNS_TEST_NAME]}'"
+  fi
+
+  be validate
+}
+
+# --- Deteccao do FortiClient (so leitura) ------------------------------------
+# Devolve 0 se ha um tunel do FortiClient ativo e preenche FCT_DETAIL.
+FCT_DETAIL=""
+forticlient_active() {
+  local -a found
+  pgrep -fl 'Fortinet/FortiClient/bin/iked' >/dev/null 2>&1 && found+=("processo iked da Fortinet ativo")
+  local ifs
+  ifs=$(ifconfig 2>/dev/null | awk '
+    /^[a-z]/ { iface=$1; sub(":", "", iface) }
+    $1=="inet" && iface ~ /^utun/ && $2 ~ /^10\.0\./ { print iface " " $2 }')
+  [[ -n "$ifs" ]] && found+=("interface ${ifs//$'\n'/, }")
+  local svc
+  svc=$("$SCUTIL_BIN" --nc list 2>/dev/null | awk '/com\.fortinet\./ && /\(Connected\)/ { print }')
+  [[ -n "$svc" ]] && found+=("servico NE do FortiClient em estado Connected")
+  FCT_DETAIL="${(j:; :)found}"
+  (( ${#found} > 0 ))
+}
+
+# --- Verificacoes pos-ligacao ------------------------------------------------
+# So com CHECK_ROUTE definido (0.14.6: vazio por omissao). A rota tem de sair pela
+# interface do tunel do backend. Excecao: se CHECK_ROUTE for a faixa da propria rede
+# local (a interface da rota tem la um endereco), o teste nao diz nada sobre a
+# VPN: avisa e nao falha.
+route_is_local() {   # interface: 0 se tem um endereco dentro de CHECK_ROUTE
+  local net="${CFG[CHECK_ROUTE]%/*}" len="${CFG[CHECK_ROUTE]#*/}" a
+  (( len > 0 )) || return 1
+  local mask=$(( (0xFFFFFFFF << (32 - len)) & 0xFFFFFFFF ))
+  local want=$(( $(ip2int "$net") & mask ))
+  for a in $(ifconfig 2>/dev/null | awk -v w="$1" '/^[a-z]/ { i=$1; sub(":", "", i) } $1=="inet" && i==w { print $2 }'); do
+    [[ "$a" == <0-255>.<0-255>.<0-255>.<0-255> ]] && (( ($(ip2int "$a") & mask) == want )) && return 0
+  done
+  return 1
+}
+check_route() {
+  local probe="${CFG[ROUTE_PROBE_IP]}"
+  [[ -z "${CFG[CHECK_ROUTE]}" ]] && { info "rota: verificacao nao configurada (CHECK_ROUTE vazio)"; return 0 }
+  local iface pattern
+  iface=$(route -n get "$probe" 2>/dev/null | awk '/interface:/ { print $2 }')
+  pattern=$(be tunnel_iface)
+  if [[ -n "$iface" && "$iface" == ${~pattern} ]]; then
+    info "rota: ${CFG[CHECK_ROUTE]} sai pelo tunel ($probe -> $iface)"
+    return 0
+  fi
+  if [[ -n "$iface" ]] && route_is_local "$iface"; then
+    warn "rota: ${CFG[CHECK_ROUTE]} e a rede local ($iface), nao a da VPN: nada verificado; defina CHECK_ROUTE com uma rede que so exista do lado da VPN, ou deixe-o vazio"
+    return 0
+  fi
+  warn "rota: ${CFG[CHECK_ROUTE]} NAO sai pelo tunel ($probe -> ${iface:-sem rota})"
+  return 1
+}
+
+check_dns() {
+  local name="${CFG[DNS_TEST_NAME]}"
+  if [[ -z "$name" ]]; then
+    info "dns: verificacao ignorada (DNS_TEST_NAME vazio)"
+    return 0
+  fi
+  local out rc
+  out=$(run_with_timeout "${CFG[DNS_TIMEOUT]}" dscacheutil -q host -a name "$name" 2>/dev/null); rc=$?
+  local ip=$(print -r -- "$out" | awk '/^ip_address:/ { print $2; exit }')
+  if (( rc == 0 )) && [[ -n "$ip" ]]; then
+    info "dns: $name -> $ip"
+    return 0
+  fi
+  (( rc == 124 )) && warn "dns: timeout a resolver $name" || warn "dns: $name nao resolve"
+  return 1
+}
+
+readonly CHECK_FAILED_MSG="LIGADO (o tunel fica de pe), mas a verificacao configurada (CHECK_ROUTE/DNS_TEST_NAME) falhou; 'vpn down' para desligar"
+post_checks() {
+  local ok=0
+  check_route || ok=1
+  check_dns || ok=1
+  return $ok
+}
+
+# --- Espera ------------------------------------------------------------------
+# Espera ate "Disconnected", ate $1 segundos.
+wait_for_disconnect() {
+  local timeout=$1 start=$SECONDS st
+  while true; do
+    st=$(be state)
+    [[ "$st" == Disconnected ]] && return 0
+    (( SECONDS - start >= timeout )) && { LAST_STATE=$st; return 1 }
+    sleep 1
+  done
+}
+
+# Espera por "Connected". 0 ligado; 1 timeout; 2 a tentativa morreu (voltou a
+# Disconnected); 3 nunca saiu de Disconnected em START_GRACE segundos.
+wait_for_connect() {
+  local timeout=$1 start=$SECONDS st seen=0 grace=$START_GRACE
+  if be_has start_grace; then
+    grace=$(be start_grace)
+  else
+    (( grace > timeout )) && grace=$timeout
+  fi
+  while true; do
+    st=$(be state)
+    LAST_STATE=$st
+    [[ "$st" == Connected ]] && return 0
+    if [[ "$st" != Disconnected ]]; then
+      seen=1
+    elif (( seen )); then
+      return 2
+    elif (( grace > 0 && SECONDS - start >= grace )); then
+      return 3
+    fi
+    (( SECONDS - start >= timeout )) && return 1
+    sleep 1
+  done
+}
+
+# --- Subcomandos ---------------------------------------------------------------
+cmd_status() {
+  local json=0
+  while (( $# )); do
+    case "$1" in
+      --json) json=1 ;;
+      -p|--profile) (( $# >= 2 )) || die $EX_USAGE "status: --profile precisa de um valor"; SELECTED_PROFILE=$2; shift ;;
+      -q|--quiet) QUIET=1 ;;
+      *) die $EX_USAGE "status: opcao desconhecida: $1" ;;
+    esac
+    shift
+  done
+  load_config
+  be preflight status
+  local st fct=0
+  st=$(be state)
+  forticlient_active && fct=1
+  # R4: o backend que controla o FortiClient e esta Connected tem o tunel ativo,
+  # mesmo que a faixa dele nao seja a da deteccao generica (10.0.x).
+  if [[ "$st" == Connected ]] && be_has owns_forticlient; then
+    local own; own=$(be tunnel_detail)
+    if [[ -n "$own" && "$FCT_DETAIL" != *"$own"* ]]; then
+      FCT_DETAIL="${FCT_DETAIL:+$FCT_DETAIL; }$own"
+    fi
+    fct=1
+  fi
+
+  if (( json )); then
+    local d=${FCT_DETAIL//\\/\\\\}; d=${d//\"/\\\"}
+    print -r -- "{\"backend\":\"${CFG[BACKEND]}\",\"state\":\"$st\"$(be status_json),\"forticlient_active\":$( (( fct )) && print true || print false ),\"forticlient_detail\":\"$d\"}"
+  elif (( ! QUIET )); then
+    print -r -- "backend:     $(be label)"
+    print -r -- "estado:      $st"
+    be status_text
+    if (( fct )) && be_has owns_forticlient; then
+      # D5: o backend controla o FortiClient: o tunel detetado e o dele (se o
+      # estado e Connected) ou de outro perfil. Nunca sao "dois tuneis".
+      if [[ "$st" == Connected ]]; then
+        print -r -- "FortiClient: tunel ATIVO, o deste backend ($FCT_DETAIL)"
+      else
+        print -r -- "FortiClient: tunel ATIVO de outro perfil ($FCT_DETAIL)"
+      fi
+    elif (( fct )); then
+      print -r -- "FortiClient: tunel ATIVO ($FCT_DETAIL)"
+      [[ "$st" != Disconnected ]] && print -ru2 -- "vpn: aviso: dois tuneis ativos (FortiClient e $(be label)); desligue um deles"
+    else
+      print -r -- "FortiClient: sem tunel ativo"
+    fi
+  fi
+  log INFO "status: $st, forticlient=$fct"
+  case "$st" in
+    Connected) return $EX_OK ;;
+    Disconnected) return $EX_DOWN ;;
+    *) return $EX_TRANSIENT ;;
+  esac
+}
+
+parse_timeout_opts() {
+  while (( $# )); do
+    case "$1" in
+      -t|--timeout)
+        (( $# >= 2 )) || die $EX_USAGE "$CMD: --timeout precisa de um valor"
+        is_uint "$2" && (( $2 >= 1 && $2 <= 900 )) || die $EX_USAGE "$CMD: --timeout tem de ser um inteiro entre 1 e 900"
+        TIMEOUT_OVERRIDE=$2; shift ;;
+      -p|--profile)
+        (( $# >= 2 )) || die $EX_USAGE "$CMD: --profile precisa de um valor"
+        SELECTED_PROFILE=$2; shift ;;
+      -q|--quiet) QUIET=1 ;;
+      *) die $EX_USAGE "$CMD: opcao desconhecida: $1" ;;
+    esac
+    shift
+  done
+}
+
+cmd_up() {
+  TIMEOUT_OVERRIDE=""
+  parse_timeout_opts "$@"
+  load_config
+  [[ -n "$TIMEOUT_OVERRIDE" ]] && CFG[CONNECT_TIMEOUT]=$TIMEOUT_OVERRIDE
+  be preflight up
+
+  if be_has dry_run && be dry_run; then
+    info "estado atual (so leitura): $(be state)"
+    be start || die $EX_ERROR "o backend nao conseguiu montar o pedido de ligacao"
+    log INFO "up: modo simulado, nada enviado"
+    return $EX_DRYRUN
+  fi
+
+  local st=$(be state)
+  if [[ "$st" == Connected ]]; then
+    info "ja ligado via $(be label); a verificar rota e DNS"
+    post_checks || die $EX_CHECK "$CHECK_FAILED_MSG"
+    return $EX_OK
+  fi
+
+  if forticlient_active; then
+    die $EX_CONFLICT "o FortiClient ja tem um tunel ativo ($FCT_DETAIL); desligue-o no app antes de 'vpn up'"
+  fi
+
+  info "a ligar via $(be label) (timeout ${CFG[CONNECT_TIMEOUT]}s)"
+  local t0=$SECONDS left
+  FCT_PREP_SECS=0
+  if [[ "$st" != Connecting ]]; then
+    be start || die $EX_ERROR "o backend recusou o pedido de ligacao"
+  fi
+  # O start pode ter ficado a escutar o resultado (forticlient real, 0.10.0):
+  # o timeout e do `up` inteiro, nao de cada fase. A espera pelo login SSO no
+  # browser (0.14.0) nao conta: tem o seu proprio FORTICLIENT_SAML_TIMEOUT.
+  left=$(( CFG[CONNECT_TIMEOUT] - (SECONDS - t0 - FCT_PREP_SECS) ))
+  (( left < 1 )) && left=1
+  LAST_STATE=""
+  wait_for_connect "$left"
+  case $? in
+    0) ;;
+    1) die $EX_TIMEOUT "nao ligou em ${CFG[CONNECT_TIMEOUT]}s (ultimo estado: ${LAST_STATE:-?}); a tentativa pode continuar, use 'vpn down' para cancelar" ;;
+    2) be cancel; die $EX_ERROR "a tentativa de ligacao falhou (voltou a Disconnected; ver $LOG_FILE)" ;;
+    3) be cancel; die $EX_ERROR "o backend nao comecou a ligar em ${START_GRACE}s (credenciais no Keychain? ver Consola)" ;;
+  esac
+  info "ligado"
+  be post_up
+  post_checks || die $EX_CHECK "$CHECK_FAILED_MSG"
+  return $EX_OK
+}
+
+cmd_down() {
+  TIMEOUT_OVERRIDE=""
+  parse_timeout_opts "$@"
+  load_config
+  [[ -n "$TIMEOUT_OVERRIDE" ]] && CFG[DISCONNECT_TIMEOUT]=$TIMEOUT_OVERRIDE
+  be preflight down
+
+  if be_has dry_run && be dry_run; then
+    info "estado atual (so leitura): $(be state)"
+    be stop || die $EX_ERROR "o backend nao conseguiu montar o pedido para desligar"
+    log INFO "down: modo simulado, nada enviado"
+    return $EX_DRYRUN
+  fi
+
+  be cancel
+
+  if [[ "$(be state)" == Disconnected ]]; then
+    info "ja desligado ($(be label))"
+    forticlient_active && info "nota: o tunel do FortiClient esta ativo e nao e controlado por este comando"
+    return $EX_OK
+  fi
+  info "a desligar $(be label)"
+  be stop || die $EX_ERROR "o backend recusou o pedido para desligar"
+  LAST_STATE=""
+  wait_for_disconnect "${CFG[DISCONNECT_TIMEOUT]}" \
+    || die $EX_TIMEOUT "nao desligou em ${CFG[DISCONNECT_TIMEOUT]}s (ultimo estado: ${LAST_STATE:-?})"
+  info "desligado"
+  return $EX_OK
+}
+
+cmd_config() {
+  while (( $# )); do
+    case "$1" in
+      -p|--profile) (( $# >= 2 )) || die $EX_USAGE "config: --profile precisa de um valor"; SELECTED_PROFILE=$2; shift ;;
+      *) die $EX_USAGE "config: argumento inesperado: $1" ;;
+    esac
+    shift
+  done
+  load_config
+  print_config_effective
+  return $EX_OK
+}
+
+cmd_help() {
+  no_args "$@"
+  cat <<EOF
+vpn $VPN_CLI_VERSION: liga, desliga e consulta a VPN por comando (macOS)
+
+Uso:
+  vpn up     [-p NOME] [-t|--timeout SEG] [-q]   liga e espera por "Connected"; verifica rota e DNS
+  vpn down   [-p NOME] [-t|--timeout SEG] [-q]   desliga e espera por "Disconnected"
+  vpn status [-p NOME] [--json] [-q]             estado do backend + deteccao do tunel FortiClient
+  vpn config [-p NOME]                           valida e mostra a configuracao efetiva
+  vpn help | -h | --help                         esta ajuda
+  vpn version
+
+Perfis (gerir varias ligacoes):
+  vpn profile list                     lista os perfis (* = ativo)
+  vpn profile create <nome> [--backend b] [--use] [CHAVE=valor ...]
+  vpn profile edit <nome> [CHAVE=valor ...]      sem chaves abre o \$EDITOR
+  vpn profile use <nome>               define o perfil ativo
+  vpn profile show [<nome>]            configuracao efetiva do perfil
+  vpn profile current                  nome do perfil ativo
+  vpn profile rm <nome> [-f]           apaga um perfil
+  vpn profile migrate                  config legado -> perfil 'default'
+  -p NOME escolhe o perfil num comando; sem -p usa-se o perfil ativo.
+
+  vpn fcprofile [show|apply]           forticlient: plist do perfil para fcconfig -o importvpn
+
+Backends: ${(j:, :)BACKENDS}
+Configuracao: $VPN_CLI_HOME  (perfis em $PROFILE_DIR; VPN_CLI_CONFIG forca um ficheiro)
+Log:          $LOG_FILE  (VPN_CLI_LOG para outro ficheiro)
+
+Codigos de saida:
+  0 sucesso / ligado        1 erro do backend        2 uso invalido
+  3 configuracao invalida   4 desligado (status)     5 timeout
+  6 ligado, verificacao falhou 7 tunel FortiClient ativo ou outro up a decorrer
+  8 backend indisponivel    9 sem permissao (forticlient: envio real nao autorizado)
+  10 a ligar/desligar (status)  11 modo simulado: mostrado, nada enviado
+EOF
+  return $EX_OK
+}
+
+# --- main ----------------------------------------------------------------------
+QUIET=0
+# Limpeza de temporarios (R3): tambem em INT/TERM/HUP, por exemplo a meio do swiftc.
+trap 'fct_cleanup' EXIT
+trap 'fct_cleanup; exit 129' HUP
+trap 'fct_cleanup; exit 130' INT
+trap 'fct_cleanup; exit 143' TERM
+LAST_STATE=""
+TIMEOUT_OVERRIDE=""
+typeset -a reply
+CMD="${1:-help}"
+(( $# )) && shift
+case "$CMD" in
+  up)      cmd_up "$@" ;;
+  down)    cmd_down "$@" ;;
+  status)  cmd_status "$@" ;;
+  config)  cmd_config "$@" ;;
+  profile) cmd_profile "$@" ;;
+  help|-h|--help) cmd_help "$@" ;;
+  version|--version) no_args "$@"; print -r -- "vpn $VPN_CLI_VERSION" ;;
+  *)
+    # Subcomando proprio de um backend (be_<nome>_cmd_<sub>), ex. `vpn profile`.
+    typeset -a be_cmds
+    be_cmds=(${(M)${(k)functions}:#be_*_cmd_$CMD})
+    if [[ "$CMD" == [a-z]## ]] && (( ${#be_cmds} )); then
+      load_config
+      be_has cmd_$CMD || die $EX_USAGE "o backend ${CFG[BACKEND]} nao tem o subcomando '$CMD'"
+      be cmd_$CMD "$@"
+    else
+      print -ru2 -- "vpn: comando desconhecido: $CMD (ver 'vpn help')"; exit $EX_USAGE
+    fi ;;
+esac
+exit $?

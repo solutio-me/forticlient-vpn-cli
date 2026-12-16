@@ -1,0 +1,5 @@
+#!/bin/zsh
+d=${FAKE_DIR:?}
+print -r -- "route $*" >> $d/calls
+print "   route to: ${@[-1]}"
+print "  interface: $(cat $d/route_iface 2>/dev/null || print en1)"

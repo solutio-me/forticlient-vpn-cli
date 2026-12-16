@@ -1,0 +1,8 @@
+#!/bin/zsh
+d=${FAKE_DIR:?}
+print 'lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
+	inet 127.0.0.1 netmask 0xff000000
+en1: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	inet 192.168.100.218 netmask 0xffffff00 broadcast 192.168.100.255'
+[[ -e $d/ifconfig_extra ]] && cat $d/ifconfig_extra
+exit 0

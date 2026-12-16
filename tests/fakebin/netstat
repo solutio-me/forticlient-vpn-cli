@@ -1,0 +1,12 @@
+#!/bin/zsh
+d=${FAKE_DIR:?}
+print -r -- "netstat $*" >> $d/calls
+print 'Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            192.168.100.1      UGScg                 en1'
+[[ -e $d/netstat ]] && { cat $d/netstat; exit 0 }
+print '10.20/16           10.0.3.4         UGSc                utun9
+10.0.3.4         10.0.3.4         UH                  utun9
+224.0.0/4          link#30            UmCS                utun9'
