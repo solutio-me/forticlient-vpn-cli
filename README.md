@@ -307,7 +307,7 @@ sobre o **perfil ativo**, ou sobre o que se indicar com `-p <nome>`.
 
 ```sh
 vpn profile list                     # lista os perfis (* marca o ativo)
-vpn profile create <nome> [--backend forticlient] [--use] [CHAVE=valor ...]
+vpn profile create <nome> [-i|--interactive] [--backend forticlient] [--use] [CHAVE=valor ...]
 vpn profile edit <nome> [CHAVE=valor ...]   # sem chaves abre o $EDITOR
 vpn profile use <nome>               # define o perfil ativo
 vpn profile show [<nome>]            # configuração efetiva (o utilizador aparece redigido)
@@ -318,6 +318,36 @@ vpn profile migrate                  # converte o config único legado no perfil
 
 - O perfil tem **todas** as chaves de `config.example` (básicas e avançadas). Um
   perfil novo é criado com os valores por omissão; edite-o para pôr os seus.
+- **Assistente interativo** (`-i`): em vez de passar `CHAVE=valor` ou editar o
+  ficheiro à mão, `vpn profile create -i <nome>` pergunta **cada** opção (básica e
+  avançada), uma a uma, com o valor por omissão pré-preenchido — **Enter** aceita
+  o padrão (já validado no #14). Cada resposta é **validada na hora** com as mesmas
+  regras do `up`/`profile edit`; um valor inválido é reperguntado sem abortar o
+  fluxo. No fim mostra um **resumo** e pede **confirmação** antes de gravar. Os
+  **segredos nunca são pedidos** no assistente: só se guardam as referências ao
+  Keychain (serviço/conta); se optar por criar a entrada na hora, é o próprio
+  `security` que pede o segredo, sem eco nem registo. Exemplo:
+  ```text
+  $ vpn profile create -i trabalho
+  Assistente de criacao do perfil 'trabalho' (Enter aceita o valor por omissao).
+  Os segredos (PSK/password) nunca sao pedidos aqui: ficam no Keychain.
+
+  -- Basico --
+    Descricao do perfil (FORTICLIENT_DESCRIPTION) [vazio]: VPN do trabalho
+    Nome da ligacao (VPN name) (FORTICLIENT_VPNNAME) [vazio]: trabalho-vpn
+    Gateway principal (host ou host:porta) (FORTICLIENT_SERVER) [vazio]: gw.exemplo.com
+    ...
+    Grupo(s) DH (um ou lista 1-32) (FORTICLIENT_P1_DHGROUP) [20]:
+    ...
+  == Resumo do perfil 'trabalho' (backend forticlient) ==
+  BACKEND=forticlient
+  FORTICLIENT_SERVER=gw.exemplo.com
+  FORTICLIENT_USER=<REDIGIDO>
+  ...
+  Gravar este perfil? [s/N]: s
+  ```
+  (`vpn profile edit -i` — reeditar um perfil existente pré-preenchido — ficou
+  **fora** deste ticket; ver a nota no fim desta secção.)
 - O **primeiro** perfil criado fica logo ativo. `create --use` força outro a ativo.
 - **Segredos** (PSK, password) nunca vão no perfil: ficam no Keychain, isolados
   por perfil. Desde a 0.16.1 a conta do Keychain por omissão é o **nome do
@@ -337,6 +367,14 @@ vpn profile migrate                  # converte o config único legado no perfil
   vpn profile edit <perfil> FORTICLIENT_PSK_ACCOUNT=<VPNNAME> FORTICLIENT_PASS_ACCOUNT=<VPNNAME>
   ```
 - Pôr uma chave por comando: `vpn profile edit trabalho FORTICLIENT_SERVER=gw.exemplo.com`.
+- **`vpn profile edit -i` (adiado):** o modo interativo da **edição** de um perfil
+  existente (mesmo assistente, mas pré-preenchido com os valores atuais) **não**
+  entra na 0.19.0. Reaproveita a maquinaria do `create -i`, mas acrescenta
+  superfície própria — pré-popular a partir do ficheiro, preservar o estado de
+  segredos já referenciados, lidar com o perfil ativo e com edições parciais — que
+  merece o seu próprio ticket e revisão de QA. Até lá, edite um perfil com
+  `vpn profile edit <nome> CHAVE=valor ...` ou `vpn profile edit <nome>` (abre o
+  `$EDITOR`), ou recrie-o com `create -i`.
 
 ### O que `up` verifica
 

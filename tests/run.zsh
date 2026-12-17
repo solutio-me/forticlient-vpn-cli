@@ -2075,6 +2075,75 @@ rmout=$($VPN profile rm -f work 2>&1); rmrc=$?
 [[ "$rmout" == *"security delete-generic-password"* ]] && ok "rm da a dica de limpar o Keychain" || ko "rm sem dica" "$rmout"
 cur=$($VPN profile current 2>&1); [[ "$cur" == *"nenhum perfil"* ]] && ok "ativo limpo apos rm do ativo" || ko "ativo nao limpo" "$cur"
 
+print "== 0.19.0: assistente interativo (profile create -i)"
+# O assistente le as respostas do stdin. O caminho (nº de perguntas) muda com
+# AUTH/ADDR/Keychain, por isso conta-se para cada conjunto de seeds e alimenta-se
+# esse nº de Enters + a confirmacao. VPNNAME/SERVER semeados para a contagem nao
+# ter reperguntas (os unicos defaults invalidos sao os obrigatorios vazios).
+iwiz_count() {   # seeds... -> nº de perguntas
+  # NB: as chavetas agrupam o `repeat` para o pipe nao o repetir (em zsh,
+  # `repeat N cmd | x` repetiria todo o pipeline).
+  { repeat 300 print -- '' } | $VPN profile create -i __wc "$@" 2>&1 \
+    | grep -oE '\([A-Z_][A-Z0-9_]*\) \[' | wc -l | tr -dc 0-9
+  command rm -f $PH/profiles/__wc 2>/dev/null
+}
+iwiz() {   # NOME CONFIRMA SEED... : aceita todos os defaults, confirma s/n
+  local name=$1 confirm=$2; shift 2
+  local n; n=$(iwiz_count "$@")
+  { repeat $n print -- ''; print -- "$confirm" } | $VPN profile create -i "$name" "$@" 2>&1
+}
+
+# (1) create -i SEM nenhum CHAVE=valor: VPNNAME/SERVER digitados posicionalmente.
+n=$({ repeat 300 print -- '' } | $VPN profile create -i __c2 FORTICLIENT_VPNNAME=x FORTICLIENT_SERVER=gw.ex.com 2>&1 | grep -oE '\([A-Z_][A-Z0-9_]*\) \[' | wc -l | tr -dc 0-9)
+command rm -f $PH/profiles/__c2 2>/dev/null
+OUT=$({ print -- ''; print -- iwvpn; print -- gw.iw.example; repeat $((n-3)) print -- ''; print -- s } | $VPN profile create -i iw 2>&1); rc=$?
+(( rc == 0 )) && [[ -f $PH/profiles/iw ]] && ok "create -i sem KV grava o perfil" || ko "create -i nao gravou (rc=$rc)" "$OUT"
+grep -qE '^FORTICLIENT_VPNNAME=iwvpn$' $PH/profiles/iw && grep -qE '^FORTICLIENT_SERVER=gw.iw.example$' $PH/profiles/iw \
+  && ok "create -i gravou VPNNAME/SERVER digitados" || ko "valores digitados nao gravados" "$(cat $PH/profiles/iw 2>&1)"
+$VPN profile show iw >/dev/null 2>&1 && ok "perfil do assistente e valido" || ko "perfil do assistente invalido"
+OUT=$($VPN profile current 2>&1); [[ "$OUT" == iw ]] && ok "assistente: perfil fica ativo (era o 1.o)" || ko "ativo != iw" "$OUT"
+
+# (2) Cobertura: o assistente pergunta 100% das chaves do config.example (modo
+# manual para incluir ADDR_IP/ADDR_MASK). BACKEND nao e perguntado (e fixo).
+OUT=$(iwiz cov s FORTICLIENT_VPNNAME=covv FORTICLIENT_SERVER=gw.cov.example FORTICLIENT_ADDR_MODE=manual FORTICLIENT_ADDR_IP=10.1.2.3)
+miss=()
+for k in "${(@f)$(grep -oE '^[A-Z_][A-Z0-9_]*' $here/../config.example | sort -u)}"; do
+  [[ "$k" == BACKEND ]] && continue
+  [[ "$OUT" == *"($k) ["* ]] || miss+=("$k")
+done
+(( ${#miss} == 0 )) && ok "assistente pergunta 100% das chaves (inclui ADDR_IP/MASK no manual)" || ko "assistente nao cobre todas" "${miss[*]}"
+
+# (3) Valor semeado flui pelo Enter e o ficheiro nao fica com linhas duplicadas.
+iwiz dh s FORTICLIENT_VPNNAME=dhv FORTICLIENT_SERVER=gw.dh.example FORTICLIENT_P1_DHGROUP=14 >/dev/null 2>&1
+[[ "$(grep -c '^FORTICLIENT_P1_DHGROUP=' $PH/profiles/dh)" == 1 ]] && grep -qE '^FORTICLIENT_P1_DHGROUP=14$' $PH/profiles/dh \
+  && ok "assistente: valor semeado flui, chave com digito sem duplicar" || ko "dup ou valor errado" "$(grep DHGROUP $PH/profiles/dh 2>&1)"
+dups=$(grep -oE '^[A-Z_][A-Z0-9_]*=' $PH/profiles/dh | sort | uniq -d)
+[[ -z "$dups" ]] && ok "perfil do assistente sem linhas duplicadas" || ko "linhas duplicadas" "$dups"
+
+# (4/5) Validacao em tempo real: VPNNAME invalido e reperguntado e corrigido.
+n=$(iwiz_count FORTICLIENT_SERVER=gw.rp.example FORTICLIENT_VPNNAME=seedok)
+OUT=$({ print -- ''; print -- 'nome invalido'; print -- boa-vpn; repeat $((n-2)) print -- ''; print -- s } | $VPN profile create -i rp FORTICLIENT_SERVER=gw.rp.example 2>&1)
+grep -qE '^FORTICLIENT_VPNNAME=boa-vpn$' $PH/profiles/rp && [[ "$OUT" == *invalido* ]] \
+  && ok "assistente: valor invalido e reperguntado ate ser valido" || ko "repergunta/validacao falhou" "$OUT"
+
+# (6) Segredos: a seccao so pede referencias ao Keychain; o ficheiro nunca tem o
+# segredo; o utilizador sensivel e redigido no prompt e no resumo (nunca em claro).
+OUT=$(iwiz sec s FORTICLIENT_VPNNAME=secv FORTICLIENT_SERVER=gw.sec.example FORTICLIENT_USER=segredo.user)
+[[ "$OUT" == *"referencias ao Keychain"* ]] && ok "assistente: segredos so por referencia" || ko "seccao de segredos" "$OUT"
+grep -qiE '^(FORTICLIENT_)?(PSK|PASSWORD|SECRET|TOKEN)=' $PH/profiles/sec && ko "perfil do assistente tem segredo!" "$(cat $PH/profiles/sec 2>&1)" || ok "perfil do assistente sem chaves de segredo"
+[[ "$OUT" == *"FORTICLIENT_USER=<REDIGIDO>"* && "$OUT" != *segredo.user* ]] && ok "assistente nao mostra o utilizador em claro" || ko "assistente vaza o utilizador" "$OUT"
+
+# (7) Cancelar no resumo ('n') nao grava nada.
+OUT=$(iwiz cancelme n FORTICLIENT_VPNNAME=cv FORTICLIENT_SERVER=gw.c.example)
+[[ "$OUT" == *cancelado* && ! -e $PH/profiles/cancelme ]] && ok "assistente: 'n' no resumo nao grava" || ko "cancelamento falhou" "$OUT"
+
+# (8) --interactive (forma longa) e recusa de nome existente antes de ler o stdin.
+iwiz lf s FORTICLIENT_VPNNAME=lfv FORTICLIENT_SERVER=gw.lf.example >/dev/null 2>&1
+[[ -f $PH/profiles/lf ]] && ok "assistente grava um 2.o perfil (lf) sem roubar o ativo" || ko "lf nao gravou"
+OUT=$($VPN profile current 2>&1); [[ "$OUT" == iw ]] && ok "assistente: ativo continua 'iw' apos 2.o create" || ko "ativo mudou" "$OUT"
+expect "create -i nome existente -> 2" 2 $VPN profile create -i iw
+expect "create --interactive backend invalido -> 2" 2 $VPN profile create --interactive z --backend wireguard
+
 # Compatibilidade: config unico legado continua a funcionar e migra para 'default'.
 PH2=$T/phome2; export VPN_CLI_HOME=$PH2; mkdir -p $PH2
 print -r -- $'BACKEND=forticlient\nFORTICLIENT_VPNNAME=legado\nFORTICLIENT_SERVER=gw.legado.example\nFORTICLIENT_PSK_FROM_KEYCHAIN=no\nFORTICLIENT_PASS_FROM_KEYCHAIN=no' > $PH2/config; chmod 600 $PH2/config

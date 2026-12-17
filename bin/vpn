@@ -15,7 +15,7 @@ umask 077
 zmodload zsh/system      # zsystem flock: um so `up` de cada vez
 zmodload zsh/datetime    # EPOCHREALTIME, para o request_id
 
-readonly VPN_CLI_VERSION="0.18.0"
+readonly VPN_CLI_VERSION="0.19.0"
 
 # --- Codigos de saida (documentados no README) -----------------------------
 readonly EX_OK=0            # sucesso / ligado (status)
@@ -1418,7 +1418,7 @@ build_profile_content() {
   local ov
   for ov in "${KV_OVERRIDES[@]}"; do set_keys[${ov%%=*}]="${ov#*=}"; done
   for line in "${(@f)base}"; do
-    if [[ "$line" == [A-Z_]##=* ]]; then
+    if [[ "$line" == [A-Z_][A-Z0-9_]#=* ]]; then
       key="${line%%=*}"
       if (( ${+set_keys[$key]} )); then
         out+="$key=${set_keys[$key]}"$'\n'; done_keys[$key]=1; continue
@@ -1503,20 +1503,228 @@ profile_list() {
   return $EX_OK
 }
 
+# --- Assistente interativo de criacao de perfil (0.19.0, ticket #15) ----------
+# Pergunta uma a uma todas as chaves do perfil, com o valor por omissao pre-
+# preenchido (Enter aceita). Valida cada resposta REUSANDO validate_config (as
+# mesmas regras do `up`/`profile edit`), reperguntando sem abortar. Os segredos
+# NUNCA passam pelo assistente: so se guardam referencias ao Keychain (servico/
+# conta); a entrada em si, se o utilizador quiser cria-la, e pedida pelo proprio
+# `security` (sem eco, sem argv, sem log). As respostas acumulam-se em WIZ.
+typeset -gA WIZ
+typeset -g WIZ_ERR=""
+
+# Valida um par chave/valor candidato contra as regras reais: monta um CFG
+# totalmente valido (defaults + respostas ja aceites, com VPNNAME/SERVER
+# placeholders se ainda vazios) e troca so a chave candidata. 0 = valido; a
+# mensagem de erro fica em WIZ_ERR. Nao duplica nenhuma regra de validacao.
+wiz_check() {
+  local key=$1 val=$2 rc
+  WIZ_ERR=$(
+    LOG_FILE=""; QUIET=1
+    CFG[BACKEND]=forticlient
+    local k
+    for k in "${(@k)WIZ}"; do CFG[$k]="${WIZ[$k]}"; done
+    [[ -n "${CFG[FORTICLIENT_VPNNAME]}" ]] || CFG[FORTICLIENT_VPNNAME]=placeholder
+    [[ -n "${CFG[FORTICLIENT_SERVER]}" ]]  || CFG[FORTICLIENT_SERVER]=placeholder.example
+    CFG[$key]="$val"
+    validate_config 2>&1 1>/dev/null
+  )
+  rc=$?
+  WIZ_ERR="${WIZ_ERR#vpn: }"
+  return $rc
+}
+
+# Le uma linha do utilizador para REPLY. Em EOF (entrada esgotada, ex. testes)
+# devolve 1 com REPLY vazio, para o chamador aceitar o default sem ciclar.
+wiz_read() { IFS= read -r REPLY }
+
+# Pergunta de texto livre/numerica, validada por wiz_check. Enter = default.
+# Valor invalido -> repergunta; sem mais input (EOF) -> fica no default e segue.
+wiz_text() {
+  local key=$1 prompt=$2; local def="${WIZ[$key]}" eof=0 show
+  show="$def"
+  (( ${SENSITIVE_KEYS[(Ie)$key]} )) && [[ -n "$def" ]] && show="$FCT_REDACTED"   # D4: nunca em claro
+  while true; do
+    print -rn -- "  $prompt ($key) [${show:-vazio}]: "
+    wiz_read || eof=1
+    [[ -z "$REPLY" ]] && REPLY="$def"
+    if wiz_check "$key" "$REPLY"; then WIZ[$key]="$REPLY"; return 0; fi
+    print -r -- "    invalido: ${WIZ_ERR} — tente de novo"
+    (( eof )) && { WIZ[$key]="$def"; return 0; }
+  done
+}
+
+# Pergunta yes/no. Enter = default. Resposta fora de yes/no -> repergunta.
+wiz_yesno() {
+  local key=$1 prompt=$2; local def="${WIZ[$key]}" eof=0
+  while true; do
+    print -rn -- "  $prompt ($key) [$def] (yes/no): "
+    wiz_read || eof=1
+    [[ -z "$REPLY" ]] && REPLY="$def"
+    case "$REPLY" in
+      yes|y|s|sim|Sim) WIZ[$key]=yes; return 0 ;;
+      no|n|nao|Nao)    WIZ[$key]=no;  return 0 ;;
+      *) print -r -- "    responda yes ou no" ; (( eof )) && { WIZ[$key]="$def"; return 0; } ;;
+    esac
+  done
+}
+
+# Pergunta de escolha fechada: so aceita uma das opcoes. Enter = default.
+wiz_choice() {
+  local key=$1 prompt=$2; shift 2
+  local def="${WIZ[$key]}" o eof=0
+  while true; do
+    print -rn -- "  $prompt ($key) [$def] (${(j:/:)@}): "
+    wiz_read || eof=1
+    [[ -z "$REPLY" ]] && REPLY="$def"
+    for o in "$@"; do [[ "$REPLY" == "$o" ]] && { WIZ[$key]="$REPLY"; return 0; }; done
+    print -r -- "    opcoes: ${(j:, :)@}" ; (( eof )) && { WIZ[$key]="$def"; return 0; }
+  done
+}
+
+wiz_header() { print -r -- ""; print -r -- "-- $1 --" }
+
+# Oferta de criar a entrada do Keychain AGORA. O segredo e pedido pelo proprio
+# `security` (sem eco/argv/log); o assistente nunca o le nem o grava. So com tty.
+wiz_secret_offer() {
+  local p=$1 svc=$2 acct=$3
+  [[ -t 0 ]] || return 0
+  print -rn -- "  Criar agora a entrada ${p} no Keychain (servico '$svc', conta '$acct')? [s/N]: "
+  local ans; IFS= read -r ans || return 0
+  [[ "$ans" == (s|S|y|Y)* ]] || return 0
+  # -U atualiza se ja existir; sem -w <valor>: o security pede o segredo escondido.
+  if security add-generic-password -U -s "$svc" -a "$acct" -T /usr/bin/security -w; then
+    info "entrada ${p} gravada no Keychain (servico '$svc', conta '$acct')"
+  else
+    warn "nao consegui gravar a entrada ${p} no Keychain; grave-a depois com: security add-generic-password -s '$svc' -a '$acct' -w"
+  fi
+}
+
+# Resumo (sem segredos; o utilizador sensivel e redigido) e confirmacao.
+wiz_summary_confirm() {
+  local name=$1 k
+  print -r -- ""
+  print -r -- "== Resumo do perfil '$name' (backend forticlient) =="
+  for k in BACKEND "${(@ko)WIZ}"; do
+    [[ "$k" == BACKEND ]] && { print -r -- "BACKEND=forticlient"; continue }
+    if (( ${SENSITIVE_KEYS[(Ie)$k]} )) && [[ -n "${WIZ[$k]}" ]]; then
+      print -r -- "$k=$FCT_REDACTED"
+    else
+      print -r -- "$k=${WIZ[$k]}"
+    fi
+  done
+  print -r -- ""
+  print -rn -- "Gravar este perfil? [s/N]: "
+  local ans; IFS= read -r ans || ans=""
+  [[ "$ans" == (s|S|y|Y|sim|Sim) ]]
+}
+
+# O assistente propriamente dito. WIZ ja vem semeado com os defaults (+ eventuais
+# CHAVE=valor passados na linha de comando). Devolve 0 e grava, ou !=0 se cancelado.
+profile_create_wizard() {
+  local name=$1
+  print -r -- "Assistente de criacao do perfil '$name' (Enter aceita o valor por omissao)."
+  print -r -- "Os segredos (PSK/password) nunca sao pedidos aqui: ficam no Keychain."
+
+  wiz_header "Basico"
+  wiz_text   FORTICLIENT_DESCRIPTION "Descricao do perfil"
+  wiz_text   FORTICLIENT_VPNNAME     "Nome da ligacao (VPN name)"
+  wiz_text   FORTICLIENT_SERVER      "Gateway principal (host ou host:porta)"
+  wiz_text   FORTICLIENT_SERVERS     "Gateways extra p/ failover (espaco/virgula; vazio = nenhum)"
+  wiz_text   FORTICLIENT_TUNNEL_NET  "Rede do tunel (a.b.c.d/nn)"
+  wiz_choice FORTICLIENT_MODE        "Modo" dry-run real
+
+  wiz_header "Autenticacao"
+  wiz_choice FORTICLIENT_AUTH "Origem da credencial EAP" password saml
+  if [[ "${WIZ[FORTICLIENT_AUTH]}" == saml ]]; then
+    WIZ[FORTICLIENT_XAUTH]=yes
+    print -r -- "  (AUTH=saml exige XAUTH=yes: definido automaticamente)"
+  else
+    wiz_yesno FORTICLIENT_XAUTH "Usar XAuth"
+  fi
+  wiz_text FORTICLIENT_USER    "Utilizador da rede (vazio se SSO/sem XAuth)"
+  wiz_text FORTICLIENT_FCTUID  "fctUID (identidade EAP do SSO; vazio = automatico)"
+  wiz_text FORTICLIENT_P12PATH "Caminho do certificado .p12 (absoluto; vazio = nenhum)"
+
+  wiz_header "SSO / SAML"
+  wiz_yesno FORTICLIENT_SAML             "Fluxo SAML ligado"
+  wiz_text  FORTICLIENT_SAML_PORT        "Porta HTTPS do gateway para o SSO"
+  wiz_yesno FORTICLIENT_EXTERNAL_BROWSER "Abrir o browser externo do sistema"
+  wiz_yesno FORTICLIENT_SAML_BACKGROUND  "Abrir o browser em segundo plano"
+  wiz_text  FORTICLIENT_SAML_REDIRECT_PORT "Porta local do redirect (0 = livre)"
+  wiz_text  FORTICLIENT_SAML_TIMEOUT       "Timeout do SSO, s (10-900)"
+  wiz_text  FORTICLIENT_SAML_HTTP_TIMEOUT  "Timeout HTTP do SSO, s (1-120)"
+  wiz_text  FORTICLIENT_SAML_CA_FILE       "CA p/ validar o SSO (caminho absoluto; vazio = sistema)"
+
+  wiz_header "Segredos (so referencias ao Keychain; o valor nunca e pedido aqui)"
+  wiz_yesno FORTICLIENT_PSK_FROM_KEYCHAIN "Ler a PSK do Keychain"
+  if [[ "${WIZ[FORTICLIENT_PSK_FROM_KEYCHAIN]}" == yes ]]; then
+    wiz_text FORTICLIENT_PSK_SERVICE  "Servico Keychain da PSK"
+    wiz_text FORTICLIENT_PSK_ACCOUNT  "Conta Keychain da PSK (vazio = nome do perfil)"
+    wiz_text FORTICLIENT_PSK_KEYCHAIN "Keychain da PSK (caminho; vazio = login)"
+    wiz_secret_offer PSK "${WIZ[FORTICLIENT_PSK_SERVICE]}" "${WIZ[FORTICLIENT_PSK_ACCOUNT]:-$name}"
+  fi
+  wiz_yesno FORTICLIENT_PASS_FROM_KEYCHAIN "Ler a password do utilizador do Keychain"
+  if [[ "${WIZ[FORTICLIENT_PASS_FROM_KEYCHAIN]}" == yes ]]; then
+    wiz_text FORTICLIENT_PASS_SERVICE  "Servico Keychain da password"
+    wiz_text FORTICLIENT_PASS_ACCOUNT  "Conta Keychain da password (vazio = nome do perfil)"
+    wiz_text FORTICLIENT_PASS_KEYCHAIN "Keychain da password (caminho; vazio = login)"
+    wiz_secret_offer PASS "${WIZ[FORTICLIENT_PASS_SERVICE]}" "${WIZ[FORTICLIENT_PASS_ACCOUNT]:-$name}"
+  fi
+
+  wiz_header "IKE (VPN Settings)"
+  wiz_choice FORTICLIENT_IKE_VERSION "IKE version" 2 1
+  wiz_choice FORTICLIENT_IKE_MODE    "Modo de troca" aggressive main
+  wiz_choice FORTICLIENT_ADDR_MODE   "Enderecamento" mode-config manual
+  if [[ "${WIZ[FORTICLIENT_ADDR_MODE]}" == manual ]]; then
+    wiz_text FORTICLIENT_ADDR_IP   "IP atribuido (a.b.c.d)"
+    wiz_text FORTICLIENT_ADDR_MASK "Mascara (a.b.c.d; vazio = nenhuma)"
+  else
+    WIZ[FORTICLIENT_ADDR_IP]=""; WIZ[FORTICLIENT_ADDR_MASK]=""
+  fi
+
+  wiz_header "Phase 1 (IKE SA)"
+  wiz_text FORTICLIENT_P1_PROPOSALS "Propostas ENC|AUTH (virgula)"
+  wiz_text FORTICLIENT_P1_DHGROUP   "Grupo(s) DH (um ou lista 1-32)"
+  wiz_text FORTICLIENT_P1_LIFETIME  "Key Life, s (120-604800)"
+  wiz_text FORTICLIENT_P1_LOCALID   "Local ID (vazio = sem srcid)"
+  wiz_yesno FORTICLIENT_P1_DPD      "Dead Peer Detection"
+  wiz_yesno FORTICLIENT_P1_NATT     "NAT Traversal"
+
+  wiz_header "Phase 2 (IPsec SA)"
+  wiz_text FORTICLIENT_P2_PROPOSALS   "Propostas ENC|AUTH (virgula)"
+  wiz_text FORTICLIENT_P2_DHGROUP     "Grupo DH (1-32)"
+  wiz_text FORTICLIENT_P2_LIFETIME_SEC "Key Life, s (120-604800)"
+  wiz_text FORTICLIENT_P2_LIFETIME_KB  "Key Life, KB (0 = desligado)"
+  wiz_yesno FORTICLIENT_P2_PFS        "Perfect Forward Secrecy"
+
+  wiz_header "Diagnostico / tempos"
+  wiz_text FORTICLIENT_REPLY_TIMEOUT "Timeout da resposta do fctctld, s (1-120)"
+  wiz_text CONNECT_TIMEOUT    "Timeout de ligacao, s (1-900)"
+  wiz_text DISCONNECT_TIMEOUT "Timeout de desligar, s (1-900)"
+  wiz_text CHECK_ROUTE        "Rota a verificar (a.b.c.d/nn; vazio = nenhuma)"
+  wiz_text ROUTE_PROBE_IP     "IP de sonda da rota (vazio = automatico)"
+  wiz_text DNS_TEST_NAME      "Nome DNS a resolver no teste (vazio = nenhum)"
+  wiz_text DNS_TIMEOUT        "Timeout do teste DNS, s (1-900)"
+
+  wiz_summary_confirm "$name"
+}
+
 profile_create() {
-  local backend=forticlient use_now=0
+  local backend=forticlient use_now=0 interactive=0
   local -a rest
   while (( $# )); do
     case "$1" in
       --backend)   (( $# >= 2 )) || die $EX_USAGE "profile create: --backend precisa de um valor"; backend=$2; shift ;;
       --backend=*) backend="${1#*=}" ;;
       --use)       use_now=1 ;;
+      -i|--interactive) interactive=1 ;;
       -*)          die $EX_USAGE "profile create: opcao desconhecida: $1" ;;
       *)           rest+=("$1") ;;
     esac
     shift
   done
-  (( ${#rest} )) || die $EX_USAGE "profile create: falta o nome (uso: vpn profile create <nome> [--backend b] [--use] [CHAVE=valor ...])"
+  (( ${#rest} )) || die $EX_USAGE "profile create: falta o nome (uso: vpn profile create <nome> [-i|--interactive] [--backend b] [--use] [CHAVE=valor ...])"
   local name="${rest[1]}"; rest=("${rest[@]:1}")
   profile_name_ok "$name" || die $EX_USAGE "nome de perfil invalido: '$name' (letras, digitos e . _ -, ate 64, nao '.'/'..')"
   (( ${BACKENDS[(Ie)$backend]} )) || die $EX_USAGE "backend invalido: '$backend' (${(j:, :)BACKENDS})"
@@ -1524,6 +1732,24 @@ profile_create() {
   local pf="$PROFILE_DIR/$name"
   [[ -e "$pf" ]] && die $EX_USAGE "perfil '$name' ja existe (use 'vpn profile edit $name')"
   collect_overrides "${rest[@]}"
+  if (( interactive )); then
+    [[ "$backend" == forticlient ]] || die $EX_USAGE "profile create -i: so o backend forticlient tem assistente"
+    # Semeia WIZ com os defaults do backend e aplica os CHAVE=valor dados (ja validados).
+    WIZ=()
+    local k b skip ov
+    for k in "${(@k)CFG}"; do
+      [[ "$k" == BACKEND ]] && continue
+      skip=0; for b in $BACKENDS; do [[ "$b" != "$backend" && "$k" == ${(U)b}_* ]] && { skip=1; break }; done
+      (( skip )) && continue
+      WIZ[$k]="${CFG[$k]}"
+    done
+    for ov in "${KV_OVERRIDES[@]}"; do WIZ[${ov%%=*}]="${ov#*=}"; done
+    if ! profile_create_wizard "$name"; then
+      info "cancelado; perfil '$name' nao foi criado"
+      return $EX_OK
+    fi
+    KV_OVERRIDES=(); for k in "${(@k)WIZ}"; do KV_OVERRIDES+=("$k=${WIZ[$k]}"); done
+  fi
   local content; content=$(build_profile_content "$(profile_scaffold "$backend")")
   write_secure "$pf" "$content"
   info "perfil '$name' criado em $pf (backend $backend)"
@@ -2115,7 +2341,8 @@ Uso:
 
 Perfis (gerir varias ligacoes):
   vpn profile list                     lista os perfis (* = ativo)
-  vpn profile create <nome> [--backend b] [--use] [CHAVE=valor ...]
+  vpn profile create <nome> [-i|--interactive] [--backend b] [--use] [CHAVE=valor ...]
+                                       -i: assistente que pergunta cada opcao
   vpn profile edit <nome> [CHAVE=valor ...]      sem chaves abre o \$EDITOR
   vpn profile use <nome>               define o perfil ativo
   vpn profile show [<nome>]            configuracao efetiva do perfil
