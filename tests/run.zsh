@@ -803,6 +803,88 @@ $H parse < $T/pkt-d.bin | grep -q '"size_ok":true' && ok "parse: disconnect de 1
 $H layout | grep -q '"disconnect_size":148,' && ok "layout com disconnect_size 148" || ko "layout disconnect_size"
 cfg "$FC"; reset_fake
 
+print "== 0.18.0 (#14): protocolo IKE/IPsec configuravel por perfil"
+# Base minima (dry-run, sem Keychain, opcao B). Sobre ela injetam-se chaves ms.
+FC14=$'BACKEND=forticlient\nFORTICLIENT_VPNNAME=acme\nFORTICLIENT_SERVER=vpn.acme.example\nFORTICLIENT_SAML=no\nFORTICLIENT_XAUTH=no\nFORTICLIENT_PSK_FROM_KEYCHAIN=no\nFORTICLIENT_PASS_FROM_KEYCHAIN=no'
+# --- Validacao de formato das novas chaves (die EX_CONFIG = 3) ---
+cfg "$FC14"$'\nFORTICLIENT_IKE_VERSION=3'
+expect "IKE version invalida -> 3" 3 $VPN status; contains "msg IKE version" "FORTICLIENT_IKE_VERSION invalido"
+cfg "$FC14"$'\nFORTICLIENT_IKE_MODE=turbo'
+expect "modo IKE invalido -> 3" 3 $VPN status; contains "msg modo" "FORTICLIENT_IKE_MODE invalido (main ou aggressive)"
+cfg "$FC14"$'\nFORTICLIENT_ADDR_MODE=manual'
+expect "manual sem IP -> 3" 3 $VPN status; contains "msg manual" "FORTICLIENT_ADDR_MODE=manual exige FORTICLIENT_ADDR_IP"
+cfg "$FC14"$'\nFORTICLIENT_ADDR_IP=10.0.0.9'
+expect "ADDR_IP em mode-config -> 3" 3 $VPN status; contains "msg addr em mode-config" "so se usam com FORTICLIENT_ADDR_MODE=manual"
+cfg "$FC14"$'\nFORTICLIENT_P1_PROPOSALS=AES128-SHA1'
+expect "proposals sem | -> 3" 3 $VPN status; contains "msg proposals" "FORTICLIENT_P1_PROPOSALS invalido"
+cfg "$FC14"$'\nFORTICLIENT_P1_DHGROUP=99'
+expect "DH group fora da faixa -> 3" 3 $VPN status; contains "msg dhgroup" "FORTICLIENT_P1_DHGROUP invalido"
+cfg "$FC14"$'\nFORTICLIENT_P2_DHGROUP=20,14'
+expect "DH group fase 2 nao aceita lista -> 3" 3 $VPN status; contains "msg p2 dhgroup" "FORTICLIENT_P2_DHGROUP invalido"
+cfg "$FC14"$'\nFORTICLIENT_P1_LIFETIME=10'
+expect "key life fase 1 curta -> 3" 3 $VPN status; contains "msg p1 lifetime" "FORTICLIENT_P1_LIFETIME"
+cfg "$FC14"$'\nFORTICLIENT_P2_LIFETIME_KB=500'
+expect "key life KB fora da faixa -> 3" 3 $VPN status; contains "msg p2 kb" "FORTICLIENT_P2_LIFETIME_KB"
+cfg "$FC14"$'\nFORTICLIENT_P1_DPD=talvez'
+expect "DPD nao-booleano -> 3" 3 $VPN status; contains "msg dpd" "FORTICLIENT_P1_DPD tem de ser yes ou no"
+cfg "$FC14"$'\nFORTICLIENT_P1_LOCALID=id com espaco'
+expect "local id com espaco -> 3" 3 $VPN status; contains "msg localid" "FORTICLIENT_P1_LOCALID invalido"
+cfg "$FC14"$'\nFORTICLIENT_SERVERS=gw1.example, nao valido!'
+expect "SERVERS com host invalido -> 3" 3 $VPN status; contains "msg servers" "FORTICLIENT_SERVERS invalido"
+# nit do security: uma lista so de separadores e recusada na camada da config.
+cfg "$FC14"$'\nFORTICLIENT_SERVERS=,,,'
+expect "SERVERS so com virgulas -> 3" 3 $VPN status; contains "msg servers so separadores" "so separadores/espacos, nenhum gateway"
+cfg "$FC14"$'\nFORTICLIENT_P1_DHGROUP=,,,'
+expect "P1_DHGROUP so com virgulas -> 3" 3 $VPN status; contains "msg dhgroup so separadores" "FORTICLIENT_P1_DHGROUP invalido"
+cfg "$FC14"$'\nFORTICLIENT_DESCRIPTION=linha1\\nlinha2'
+expect "descricao de uma linha" 4 $VPN status   # \\n literal (backslash-n), nao quebra: valido
+# --- Default inalterado: um perfil sem as chaves novas monta o mesmo pacote ---
+# (ja coberto por FIELDS_A/pktchk A acima; aqui so confirmamos que as chaves
+# existem no scaffold e no config efetivo.)
+cfg "$FC"
+expect "config efetivo lista as chaves novas" 0 $VPN config
+contains "config: IKE_MODE" "FORTICLIENT_IKE_MODE=aggressive"
+contains "config: P1_PROPOSALS" "FORTICLIENT_P1_PROPOSALS=AES128|SHA1,AES256|SHA256"
+contains "config: P2_PFS" "FORTICLIENT_P2_PFS=yes"
+contains "config: SERVERS" "FORTICLIENT_SERVERS="
+contains "config: DESCRIPTION" "FORTICLIENT_DESCRIPTION="
+# --- Combo alternativo monta um CONNECT com os valores novos ---
+FC14ALT=$FC14$'\nFORTICLIENT_IKE_VERSION=1\nFORTICLIENT_IKE_MODE=main\nFORTICLIENT_P1_PROPOSALS=AES256|SHA256\nFORTICLIENT_P1_DHGROUP=14 5\nFORTICLIENT_P1_LIFETIME=28800\nFORTICLIENT_P1_DPD=no\nFORTICLIENT_P1_NATT=yes\nFORTICLIENT_P1_LOCALID=acme-client@acme.example\nFORTICLIENT_P2_PROPOSALS=AES256|SHA256\nFORTICLIENT_P2_DHGROUP=14\nFORTICLIENT_P2_LIFETIME_SEC=3600\nFORTICLIENT_P2_LIFETIME_KB=0\nFORTICLIENT_P2_PFS=no\nFORTICLIENT_ADDR_MODE=manual\nFORTICLIENT_ADDR_IP=10.9.0.5\nFORTICLIENT_ADDR_MASK=255.255.255.0'
+cfg "$FC14ALT"; reset_fake
+expect "combo alternativo: up simulado -> 11" 11 $VPN up -q
+FCT_MANGLE="tee $T/pkt-alt.bin" expect "combo alternativo capturado" 11 $XS up -q
+python3 -I - $T/pkt-alt.bin <<'PYALT' && ok "combo alternativo: todos os campos novos nos offsets do sec. 13 (ike v1, main, DH14, keylife, local_id, remote_net_addr)" || ko "combo alternativo sec. 13"
+import struct, sys
+d = open(sys.argv[1], "rb").read()
+u = lambda o: struct.unpack_from("<I", d, o)[0]
+z = lambda o, n: d[o:o+n].split(b"\0", 1)[0].decode()
+assert u(0x4764) == 1, ("ike_version", u(0x4764))           # 0x4764 ike_version
+assert z(0x477c, 16) == "main", z(0x477c, 16)               # 0x477c exg_mode
+assert u(0x478c) == 14, u(0x478c)                           # 0x478c dh_group (primeiro da lista)
+assert z(0x4790, 0x200) == "14 5", z(0x4790, 0x200)         # 0x4790 dh_groups_new = lista
+assert z(0x4990, 0x200) == "AES256|SHA256"                  # 0x4990 proposals fase 1
+assert u(0x4b90) == 28800, u(0x4b90)                        # 0x4b90 key_life
+assert u(0x4b94) == 0 and u(0x4b98) == 1                    # dpd=0, natt=1
+assert u(0x4bbc) == 0                                       # 0x4bbc mode_cfg_enabled=0 (manual)
+assert z(0x4bcc, 0x200) == "10.9.0.5 255.255.255.0"         # 0x4bcc remote_net_addr (manual)
+assert z(0x4eac, 0x100) == "acme-client@acme.example"       # 0x4eac local_id
+assert z(0x4fb0, 0x200) == "AES256|SHA256"                  # fase 2 proposals
+assert u(0x51b0) == 14 and u(0x51d4) == 3600 and u(0x51d8) == 0  # p2 dh/keylife/kb
+assert u(0x51e0) == 0                                       # p2_pfs_enabled=0
+PYALT
+expect "combo alternativo: resumo dry-run detalhado -> 11" 11 $VPN up   # sem -q: imprime o resumo
+contains "dry-run mostra ike v1/main" "ike:        v1 modo main"
+contains "dry-run mostra phase1" "phase1:     AES256|SHA256; DH 14 5"
+contains "dry-run mostra phase2 e PFS" "PFS no"
+contains "dry-run mostra enderecamento manual" "enderecamento manual (10.9.0.5 255.255.255.0)"
+# --- Multiplos gateways: lista ordenada, sem repetidos, visivel no dry-run ---
+cfg "$FC14"$'\nFORTICLIENT_SERVERS=gw2.example, gw3.example gw2.example'
+reset_fake
+expect "gateways: up simulado -> 11" 11 $VPN up   # sem -q: imprime a linha gateways:
+contains "dry-run: failover ordenado e deduplicado" "gateways:   3 (failover por ordem): vpn.acme.example, gw2.example, gw3.example; este pacote usa vpn.acme.example"
+# (A descricao em 'profile list' e testada na seccao de perfis nomeados, abaixo.)
+cfg "$FC"; reset_fake
+
 print "== 0.9.0: envio real, so contra o mock (nunca o socket real)"
 # Resposta simulada: rep <msgtype> int <codigo> | rep <msgtype> txt <texto> | rep <msgtype> raw <hex do corpo>
 rep() {
@@ -832,6 +914,27 @@ python3 -I $PKTCHK $T/mock-rx.bin disconnect >/dev/null 2>&1 && ok "real: DISCON
 cfg "$FC"$'\nFORTICLIENT_MODE=real\nFORTICLIENT_XAUTH=no'; scn action=close tunnel=up
 RSOCK=$MOCK expect "real B: up -> 0" 0 realx $VPN up -q -t 3
 python3 -I $PKTCHK $T/mock-rx.bin B >/dev/null 2>&1 && ok "real B: bytes recebidos = opcao B (sem user nem password)" || ko "real B" "$(python3 -I $PKTCHK $T/mock-rx.bin B 2>&1)"
+reset_fake
+# Failover real (0.18.0, #14): com FORTICLIENT_SERVERS, o connect ITERA os
+# gateways. Cenario sem tunel: os dois falham -> o mock recebe 2 CONNECTs (um por
+# gateway) e o ultimo usa o 2.o gateway (prova a iteracao, nao so a exibicao).
+cfg "$FC"$'\nFORTICLIENT_MODE=real\nFORTICLIENT_XAUTH=no\nFORTICLIENT_SERVERS=gw2.example.net'
+scn action=close tunnel=none; n0=$(mock_n)
+RSOCK=$MOCK expect "failover: gw1 e gw2 sem tunel -> 5" 5 realx $VPN up -t 2
+[[ "$(mock_n)" == $(( n0 + 2 )) ]] && ok "failover: 2 CONNECTs enviados (um por gateway)" || ko "failover: $(mock_n) CONNECTs (esperado $(( n0 + 2 )))"
+contains "failover: avisou que ia tentar o proximo" "a tentar o proximo"
+contains "failover: erro final cita o ultimo de 2 gateways" "(ultimo de 2 gateways)"
+python3 -I - $T/mock-rx.bin <<'PYFO' && ok "failover: o ultimo CONNECT usou o 2.o gateway (gw2.example.net)" || ko "failover: server do ultimo pacote"
+import sys
+d = open(sys.argv[1], "rb").read()
+s = d[0x14:0x14+128].split(b"\0", 1)[0].decode()
+assert s == "gw2.example.net", s
+PYFO
+# Sucesso no 1.o gateway: nao chega a tentar o 2.o (so 1 CONNECT).
+scn action=close tunnel=up; n0=$(mock_n)
+RSOCK=$MOCK expect "failover: 1.o gateway liga -> 0" 0 realx $VPN up -q -t 3
+[[ "$(mock_n)" == $(( n0 + 1 )) ]] && ok "failover: 1.o gateway liga, 2.o nem e tentado (1 CONNECT)" || ko "failover: $(mock_n) CONNECTs (esperado $(( n0 + 1 )))"
+scn action=close tunnel=down; RSOCK=$MOCK realx $VPN down -q -t 3 >/dev/null 2>&1
 reset_fake
 # Mapeamento da resposta (provisorio, sec. 9.5).
 cfg "$FC"$'\nFORTICLIENT_MODE=real\nFORTICLIENT_REPLY_TIMEOUT=1'
@@ -1916,6 +2019,11 @@ expect "create backend invalido -> 2" 2 $VPN profile create z --backend wireguar
 # list mostra os dois, com * no ativo.
 OUT=$($VPN profile list 2>&1)
 [[ "$OUT" == *"* work"* && "$OUT" == *"casa"* && "$OUT" == *gw1.example.com* ]] && ok "list mostra perfis e marca o ativo" || ko "list incompleto" "$OUT"
+
+# Descricao do perfil (0.18.0, #14): aparece no 'profile list'.
+$VPN profile edit casa FORTICLIENT_DESCRIPTION="VPN de casa" >/dev/null 2>&1
+OUT=$($VPN profile list 2>&1)
+[[ "$OUT" == *"casa"*"-- VPN de casa"* ]] && ok "list mostra a descricao do perfil" || ko "list sem descricao" "$OUT"
 
 # Paridade: o perfil forticlient expoe 100% das chaves de config.example.
 exkeys=("${(@f)$(grep -oE '^[A-Z_][A-Z0-9_]*' $here/../config.example | sort -u)}")

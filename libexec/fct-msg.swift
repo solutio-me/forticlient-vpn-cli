@@ -85,6 +85,13 @@ let FIELDS: [FieldDef] = [
     FieldDef(name: "vip_enabled", offset: 0x4bb4, type: .u32, source: "export do fcconfig, ancora -0x5938 (13.2)"),
     // 0x4bb8: oculto, provavel vip_type (13.2): fica a zero.
     FieldDef(name: "mode_cfg_enabled", offset: 0x4bbc, type: .u32, source: "export do fcconfig, ancora -0x5938 (13.2)"),
+    // remote_net_addr (0x4bcc, 13.3): enderecamento manual (ADDR_MODE=manual). OFFSET
+    // documentado mas SEM leitor confirmado no daemon: so se escreve quando o perfil
+    // pede modo manual; mode-config (default) nunca o toca. Pendente de validacao ao vivo (#14).
+    FieldDef(name: "remote_net_addr", offset: 0x4bcc, type: .cstr(0x200), source: "13.3: enderecamento manual; offset documentado, leitor nao confirmado (pendente #14)"),
+    // local_id (0x4eac, 13.3): Phase 1 Local ID. LEITOR CONFIRMADO (sec. 20.4a: a linha
+    // `srcid "%s"` do iked.conf so sai se este campo != vazio). Default vazio => sem srcid.
+    FieldDef(name: "local_id", offset: 0x4eac, type: .cstr(0x100), source: "13.3 + 20.4a: lido pelo iked_conf_gen_config_file (srcid); struct 0x4e98"),
     // ipsec_settings (fase 2), 13.3. dh_group, key_life e key_life_kbytes sao lidos pelo fctctld.
     FieldDef(name: "p2_proposals", offset: 0x4fb0, type: .cstr(0x200), source: "export do fcconfig, ancora -0x5938 (13.3)"),
     FieldDef(name: "p2_dh_group", offset: 0x51b0, type: .u32, source: "13.3; lido pelo fctctld (cmpl $0x12/$0x13)"),

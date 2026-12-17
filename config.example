@@ -48,6 +48,12 @@ FORTICLIENT_MODE=dry-run
 # (FORTICLIENT_ORI_SERVER foi retirado na 0.6.0: nao existe no CONNECT IKEv2.)
 FORTICLIENT_VPNNAME=example-vpn
 FORTICLIENT_SERVER=vpn.example.com
+# Gateways redundantes (opcional, 0.18.0): host[:porta] extra, separados por
+# espaco ou virgula. O `up` tenta-os por ordem, a seguir ao principal.
+FORTICLIENT_SERVERS=
+# Descricao livre do perfil (opcional): metadado local, aparece em
+# `vpn profile list`. Uma linha, ate 200 caracteres. Nao vai no CONNECT.
+FORTICLIENT_DESCRIPTION=
 # Utilizador, maximo 64 caracteres (a password NUNCA vai aqui: Keychain).
 # Obrigatorio para o `up` com FORTICLIENT_XAUTH=yes (com FORTICLIENT_AUTH=saml e so o recurso)
 # Sensivel: aparece sempre como <REDIGIDO> em todas as saidas e nunca no log.
@@ -128,3 +134,46 @@ FORTICLIENT_PASS_FROM_KEYCHAIN=yes
 FORTICLIENT_PASS_SERVICE=vpn-cli-forticlient-password
 FORTICLIENT_PASS_ACCOUNT=
 FORTICLIENT_PASS_KEYCHAIN=
+
+# --- Advanced Settings: protocolo IKE/IPsec (0.18.0, ticket #14) ----------------
+# Equivalente ao "Advanced Settings" do FortiClient (VPN Settings, Phase 1, Phase 2).
+# Os valores por omissao sao EXATAMENTE os do perfil validado ao vivo
+# (example-vpn): um perfil que nao mexa nestas chaves monta um CONNECT
+# byte-a-byte igual ao da 0.17.0. So altere para outro gateway FortiClient.
+#
+# VPN Settings:
+#   IKE version: 1 ou 2.
+FORTICLIENT_IKE_VERSION=2
+#   Modo de troca (exg_mode): main ou aggressive.
+FORTICLIENT_IKE_MODE=aggressive
+#   Enderecamento: mode-config (o gateway atribui, omissao) ou manual.
+#   Com manual, defina FORTICLIENT_ADDR_IP (e opcionalmente a mascara).
+#   NOTA: na ronda ao vivo de 2026-12-16, o modo manual NAO estabeleceu tunel
+#   contra um gateway que exige mode-config (falhou no IKE_AUTH final, mesmo com
+#   SA_INIT e SAML OK); use mode-config salvo num gateway configurado para
+#   enderecamento estatico (ver docs/re-fctctld.md §37.5).
+FORTICLIENT_ADDR_MODE=mode-config
+FORTICLIENT_ADDR_IP=
+FORTICLIENT_ADDR_MASK=
+#
+# Phase 1 (IKE SA):
+#   Propostas "ENC|AUTH" separadas por virgula (ex.: AES128|SHA1,AES256|SHA256).
+FORTICLIENT_P1_PROPOSALS=AES128|SHA1,AES256|SHA256
+#   Grupo(s) DH: um (ex.: 20) ou uma lista por espaco/virgula (ex.: "20 14 5").
+FORTICLIENT_P1_DHGROUP=20
+#   Key Life da fase 1, em segundos (120 a 604800).
+FORTICLIENT_P1_LIFETIME=86400
+#   Local ID (opcional): vazio = sem linha srcid; senao um FQDN/email/DN simples.
+FORTICLIENT_P1_LOCALID=
+#   Dead Peer Detection e NAT Traversal: yes/no.
+FORTICLIENT_P1_DPD=yes
+FORTICLIENT_P1_NATT=yes
+#
+# Phase 2 (IPsec SA):
+FORTICLIENT_P2_PROPOSALS=AES128|SHA1,AES256|SHA256
+FORTICLIENT_P2_DHGROUP=20
+#   Key Life da fase 2: segundos (120 a 604800) e KBytes (0 = desligado, ou >=1024).
+FORTICLIENT_P2_LIFETIME_SEC=43200
+FORTICLIENT_P2_LIFETIME_KB=5120
+#   Perfect Forward Secrecy: yes/no.
+FORTICLIENT_P2_PFS=yes

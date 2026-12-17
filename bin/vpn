@@ -15,7 +15,7 @@ umask 077
 zmodload zsh/system      # zsystem flock: um so `up` de cada vez
 zmodload zsh/datetime    # EPOCHREALTIME, para o request_id
 
-readonly VPN_CLI_VERSION="0.17.0"
+readonly VPN_CLI_VERSION="0.18.0"
 
 # --- Codigos de saida (documentados no README) -----------------------------
 readonly EX_OK=0            # sucesso / ligado (status)
@@ -92,6 +92,33 @@ CFG=(
   FORTICLIENT_PASS_ACCOUNT  ""
   FORTICLIENT_PASS_KEYCHAIN ""
   FORTICLIENT_TUNNEL_NET    "10.0.0.0/16"
+  # Gateways redundantes e metadados do perfil (0.18.0). FORTICLIENT_SERVER e o
+  # gateway principal; FORTICLIENT_SERVERS lista gateways extra (espaco/virgula),
+  # tentados por ordem a seguir ao principal no up. DESCRIPTION e so metadado local.
+  FORTICLIENT_SERVERS       ""
+  FORTICLIENT_DESCRIPTION   ""
+  # --- Protocolo IPsec/IKE, configuravel por perfil (0.18.0, ticket #14) ---
+  # Os valores por omissao sao EXATAMENTE os do unico perfil validado ao vivo
+  # (example-vpn): um perfil sem estas chaves monta um CONNECT byte-a-byte
+  # igual ao da 0.17.0. VPN Settings:
+  FORTICLIENT_IKE_VERSION   "2"             # 1 ou 2
+  FORTICLIENT_IKE_MODE      "aggressive"    # main ou aggressive (exg_mode)
+  FORTICLIENT_ADDR_MODE     "mode-config"   # mode-config ou manual
+  FORTICLIENT_ADDR_IP       ""              # so quando ADDR_MODE=manual
+  FORTICLIENT_ADDR_MASK     ""              # so quando ADDR_MODE=manual
+  # Phase 1:
+  FORTICLIENT_P1_PROPOSALS  "AES128|SHA1,AES256|SHA256"
+  FORTICLIENT_P1_DHGROUP    "20"            # um grupo ou lista (ex.: "20 14 5")
+  FORTICLIENT_P1_LIFETIME   "86400"         # Key Life da fase 1, em segundos
+  FORTICLIENT_P1_LOCALID    ""              # Local ID (vazio = sem srcid)
+  FORTICLIENT_P1_DPD        "yes"           # Dead Peer Detection
+  FORTICLIENT_P1_NATT       "yes"           # NAT Traversal
+  # Phase 2:
+  FORTICLIENT_P2_PROPOSALS  "AES128|SHA1,AES256|SHA256"
+  FORTICLIENT_P2_DHGROUP    "20"
+  FORTICLIENT_P2_LIFETIME_SEC "43200"       # Key Life da fase 2, em segundos
+  FORTICLIENT_P2_LIFETIME_KB  "5120"        # Key Life da fase 2, em KBytes
+  FORTICLIENT_P2_PFS        "yes"           # Perfect Forward Secrecy
 )
 readonly ALLOWED_KEYS=(${(k)CFG})
 # Chaves sensiveis (nao sao segredos, mas nunca aparecem em claro em nenhuma
@@ -202,6 +229,9 @@ readonly FCT_PASS_MAX=128          # password e char[129] (sec. 11.2); EAP-MSCHA
 # maiusculas, sem (b): sec. 24.2), caso o fctctld/iked os ecoe numa razao
 # (p1down/racoon_error) ou noutro texto. Vazia fora do modo real.
 typeset -ga FCT_SECRETS=()
+# Gateway da tentativa atual de ligacao (0.18.0, #14): o laco de failover do `up`
+# poe aqui cada gateway por ordem; vazio = usa FORTICLIENT_SERVER. Lido por fct_fields.
+typeset -g FCT_ATTEMPT_GATEWAY=""
 
 be_forticlient_validate() {
   case "${CFG[FORTICLIENT_MODE]}" in dry-run|real) ;; *)
@@ -225,7 +255,8 @@ be_forticlient_validate() {
   [[ "${CFG[FORTICLIENT_TUNNEL_NET]}" == <0-255>.<0-255>.<0-255>.<0-255>/<8-32> ]] \
     || die $EX_CONFIG "FORTICLIENT_TUNNEL_NET invalido (esperado a.b.c.d/nn, nn entre 8 e 32)"
   local k
-  for k in FORTICLIENT_SAML FORTICLIENT_SAML_BACKGROUND FORTICLIENT_EXTERNAL_BROWSER FORTICLIENT_XAUTH FORTICLIENT_PSK_FROM_KEYCHAIN FORTICLIENT_PASS_FROM_KEYCHAIN; do
+  for k in FORTICLIENT_SAML FORTICLIENT_SAML_BACKGROUND FORTICLIENT_EXTERNAL_BROWSER FORTICLIENT_XAUTH FORTICLIENT_PSK_FROM_KEYCHAIN FORTICLIENT_PASS_FROM_KEYCHAIN \
+           FORTICLIENT_P1_DPD FORTICLIENT_P1_NATT FORTICLIENT_P2_PFS; do
     case "${CFG[$k]}" in yes|no) ;; *) die $EX_CONFIG "$k tem de ser yes ou no" ;; esac
   done
   is_uint "${CFG[FORTICLIENT_SAML_PORT]}" && (( CFG[FORTICLIENT_SAML_PORT] >= 1 && CFG[FORTICLIENT_SAML_PORT] <= 65535 )) \
@@ -262,6 +293,95 @@ be_forticlient_validate() {
         || die $EX_CONFIG "FORTICLIENT_${p}_KEYCHAIN tem de ser um caminho absoluto (letras, digitos e . _ - /, sem '.', '..' nem '//')"
     fi
   done
+  be_forticlient_validate_proto
+}
+
+# Validacao dos campos de protocolo IKE/IPsec (0.18.0, ticket #14). Separada para
+# nao inchar o validate principal. Os defaults (= perfil validado ao vivo) passam
+# todos; so recusa valores fora de formato antes de montarem um CONNECT.
+be_forticlient_validate_proto() {
+  case "${CFG[FORTICLIENT_IKE_VERSION]}" in 1|2) ;; *)
+    die $EX_CONFIG "FORTICLIENT_IKE_VERSION invalido (1 ou 2)" ;;
+  esac
+  case "${CFG[FORTICLIENT_IKE_MODE]}" in main|aggressive) ;; *)
+    die $EX_CONFIG "FORTICLIENT_IKE_MODE invalido (main ou aggressive)" ;;
+  esac
+  # Enderecamento. mode-config: o gateway atribui (sem IP/mascara). manual: exige IP.
+  case "${CFG[FORTICLIENT_ADDR_MODE]}" in
+    mode-config)
+      [[ -z "${CFG[FORTICLIENT_ADDR_IP]}" && -z "${CFG[FORTICLIENT_ADDR_MASK]}" ]] \
+        || die $EX_CONFIG "FORTICLIENT_ADDR_IP/MASK so se usam com FORTICLIENT_ADDR_MODE=manual" ;;
+    manual)
+      [[ "${CFG[FORTICLIENT_ADDR_IP]}" == <0-255>.<0-255>.<0-255>.<0-255> ]] \
+        || die $EX_CONFIG "FORTICLIENT_ADDR_MODE=manual exige FORTICLIENT_ADDR_IP (a.b.c.d)"
+      [[ -z "${CFG[FORTICLIENT_ADDR_MASK]}" || "${CFG[FORTICLIENT_ADDR_MASK]}" == <0-255>.<0-255>.<0-255>.<0-255> ]] \
+        || die $EX_CONFIG "FORTICLIENT_ADDR_MASK invalido (a.b.c.d)" ;;
+    *) die $EX_CONFIG "FORTICLIENT_ADDR_MODE invalido (mode-config ou manual)" ;;
+  esac
+  # Propostas IKE: lista nao vazia de pares ENC|AUTH, separados por virgula.
+  # Cabe no campo de 0x200 bytes (terminador incluido).
+  local ph
+  for ph in P1 P2; do
+    fct_proposals_ok "${CFG[FORTICLIENT_${ph}_PROPOSALS]}" \
+      || die $EX_CONFIG "FORTICLIENT_${ph}_PROPOSALS invalido (lista ENC|AUTH separada por virgula, ex.: AES128|SHA1,AES256|SHA256; maximo 511 bytes)"
+  done
+  # DH group: fase 1 pode ser lista (espaco ou virgula), fase 2 e um so.
+  fct_dhgroups_ok "${CFG[FORTICLIENT_P1_DHGROUP]}" \
+    || die $EX_CONFIG "FORTICLIENT_P1_DHGROUP invalido (um grupo DH 1-32, ou lista separada por espaco/virgula)"
+  [[ "${CFG[FORTICLIENT_P2_DHGROUP]}" == <1-32> ]] \
+    || die $EX_CONFIG "FORTICLIENT_P2_DHGROUP invalido (um grupo DH entre 1 e 32)"
+  # Key Life. Fase 1 e fase 2 (segundos): janela ampla mas finita.
+  is_uint "${CFG[FORTICLIENT_P1_LIFETIME]}" && (( CFG[FORTICLIENT_P1_LIFETIME] >= 120 && CFG[FORTICLIENT_P1_LIFETIME] <= 604800 )) \
+    || die $EX_CONFIG "FORTICLIENT_P1_LIFETIME tem de ser um inteiro entre 120 e 604800 (segundos)"
+  is_uint "${CFG[FORTICLIENT_P2_LIFETIME_SEC]}" && (( CFG[FORTICLIENT_P2_LIFETIME_SEC] >= 120 && CFG[FORTICLIENT_P2_LIFETIME_SEC] <= 604800 )) \
+    || die $EX_CONFIG "FORTICLIENT_P2_LIFETIME_SEC tem de ser um inteiro entre 120 e 604800 (segundos)"
+  # Key Life em KBytes: 0 = desligado; senao um minimo razoavel.
+  is_uint "${CFG[FORTICLIENT_P2_LIFETIME_KB]}" && (( CFG[FORTICLIENT_P2_LIFETIME_KB] == 0 || ( CFG[FORTICLIENT_P2_LIFETIME_KB] >= 1024 && CFG[FORTICLIENT_P2_LIFETIME_KB] <= 4294967295 ) )) \
+    || die $EX_CONFIG "FORTICLIENT_P2_LIFETIME_KB tem de ser 0 (desligado) ou um inteiro entre 1024 e 4294967295 (KBytes)"
+  # Local ID (fase 1): opcional. Cabe em 0x100 bytes; caracteres de um FQDN/email/DN simples.
+  local lid="${CFG[FORTICLIENT_P1_LOCALID]}"
+  [[ -z "$lid" || ( "$lid" == [A-Za-z0-9._@=-]## && ${#lid} -le 255 ) ]] \
+    || die $EX_CONFIG "FORTICLIENT_P1_LOCALID invalido (letras, digitos e . _ @ = -, maximo 255)"
+  # Gateways redundantes: cada um host ou host:porta, separados por espaco/virgula.
+  # Vazio = sem gateways extra; um valor so com separadores (ex.: ",,,") e recusado.
+  local g; local -i gseen=0
+  for g in ${(s:,:)${CFG[FORTICLIENT_SERVERS]//[[:space:]]/,}}; do
+    [[ -z "$g" ]] && continue
+    [[ "$g" == [A-Za-z0-9]([A-Za-z0-9.-]#[A-Za-z0-9])#(:<1-65535>|) && ${#${g%%:*}} -le 127 ]] \
+      || die $EX_CONFIG "FORTICLIENT_SERVERS invalido: '$g' nao e host nem host:porta"
+    (( gseen++ ))
+  done
+  [[ -z "${CFG[FORTICLIENT_SERVERS]}" || gseen -gt 0 ]] \
+    || die $EX_CONFIG "FORTICLIENT_SERVERS invalido (so separadores/espacos, nenhum gateway)"
+  # Descricao: metadado local de uma linha, sem caracteres de controlo.
+  local desc="${CFG[FORTICLIENT_DESCRIPTION]}"
+  [[ ${#desc} -le 200 && "$desc" != *[$'\n\r\t']* ]] \
+    || die $EX_CONFIG "FORTICLIENT_DESCRIPTION invalido (uma linha, maximo 200 caracteres, sem tabs)"
+}
+
+# Valida uma lista de propostas IKE "ENC|AUTH,ENC|AUTH,...". 0 = valido.
+fct_proposals_ok() {
+  local list=$1 pair
+  [[ -n "$list" ]] || return 1
+  (( ${#list} <= 511 )) || return 1       # cabe no campo cstr(0x200) com terminador
+  for pair in ${(s:,:)list}; do
+    [[ "$pair" == [A-Za-z0-9]##\|[A-Za-z0-9]## ]] || return 1
+  done
+  return 0
+}
+
+# Valida um grupo DH ou uma lista (espaco/virgula) de grupos 1-32. Exige pelo
+# menos um grupo nao vazio (uma lista so de separadores, ex.: ",,,", e recusada).
+# 0 = valido.
+fct_dhgroups_ok() {
+  local list=$1 g; local -i seen=0
+  [[ -n "$list" ]] || return 1
+  for g in ${(s:,:)${list//[[:space:]]/,}}; do
+    [[ -z "$g" ]] && continue
+    [[ "$g" == <1-32> ]] || return 1
+    (( seen++ ))
+  done
+  (( seen > 0 ))
 }
 
 
@@ -326,9 +446,13 @@ be_forticlient_tunnel_detail()    { local t; t=$(fct_our_tunnel) && print -r -- 
 be_forticlient_dry_run()      { [[ "${CFG[FORTICLIENT_MODE]}" == dry-run ]] }
 be_forticlient_label()        { print -r -- "forticlient (perfil \"${CFG[FORTICLIENT_VPNNAME]}\", ${CFG[FORTICLIENT_MODE]})" }
 be_forticlient_tunnel_iface() { print -r -- 'utun<->' }
+# FCT_UP_LOCKED: o lock do `up` e deste processo e segura-se uma so vez. No
+# failover (0.18.0) o start e chamado por gateway; re-travar o mesmo ficheiro no
+# mesmo processo pode falhar (flock por fd), por isso trava-se so a 1.a vez.
+typeset -gi FCT_UP_LOCKED=0
 be_forticlient_start() {
   if ! be_forticlient_dry_run; then
-    fct_up_lock
+    (( FCT_UP_LOCKED )) || { fct_up_lock; FCT_UP_LOCKED=1 }
     if [[ "$(be_forticlient_state)" == Connected ]]; then info "ja ligado por outro 'vpn up'"; return 0; fi
   fi
   fct_dispatch connect
@@ -346,6 +470,10 @@ fct_up_lock() {
 # aparece depois da autenticacao no browser. Graca 0 = sem graca: so o timeout
 # conta (codigo 5, "a tentativa pode continuar").
 be_forticlient_start_grace()  { print -r -- 0 }
+# Lista ordenada de gateways deste perfil, um por linha (0.18.0, #14): o `up`
+# percorre-a e tenta ligar a cada um por ordem (failover). Com um so gateway, e
+# uma linha e o comportamento e igual ao de antes.
+be_forticlient_gateways() { local -a reply; fct_gateways; print -rl -- "${reply[@]}" }
 be_forticlient_stop() {
   fct_dispatch disconnect || return
   be_forticlient_dry_run || fct_holder_stop
@@ -559,8 +687,12 @@ fct_exec() { "$FCT_HELPER_BIN" "$@" }
 # ori_server e p12path NAO existem nesta struct (sao do ramo SSL-VPN): nao vao.
 # server: so o host; o fctctld faz strlcpy + _resolv_addr, uma porta nao resolve.
 # DISCONNECT (sec. 12.3): o handler 5 so le o server; e o unico campo.
+# $2 opcional: o gateway a usar (host[:porta]). Por omissao, o gateway da tentativa
+# atual ($FCT_ATTEMPT_GATEWAY, posto pelo laco de failover do `up`) ou, se vazio,
+# o FORTICLIENT_SERVER principal. Permite percorrer FORTICLIENT_SERVERS.
 fct_fields() {
-  local kind=$1 server="${CFG[FORTICLIENT_SERVER]%%:*}"
+  local kind=$1 server="${2:-${FCT_ATTEMPT_GATEWAY:-${CFG[FORTICLIENT_SERVER]}}}"
+  server="${server%%:*}"
   if [[ $kind == disconnect ]]; then
     reply=("server=$server")
     return 0
@@ -568,17 +700,43 @@ fct_fields() {
   local sso=0 ext=0
   [[ "${CFG[FORTICLIENT_SAML]}" == yes ]] && sso=1
   [[ "${CFG[FORTICLIENT_EXTERNAL_BROWSER]}" == yes ]] && ext=1
+  # Campos de protocolo, agora do perfil (0.18.0, #14). Os defaults de CFG sao os
+  # do perfil validado ao vivo, por isso um perfil sem estas chaves monta o mesmo
+  # CONNECT da 0.17.0.
+  local dpd=0 natt=0 pfs=0 modecfg=0
+  [[ "${CFG[FORTICLIENT_P1_DPD]}" == yes ]] && dpd=1
+  [[ "${CFG[FORTICLIENT_P1_NATT]}" == yes ]] && natt=1
+  [[ "${CFG[FORTICLIENT_P2_PFS]}" == yes ]] && pfs=1
+  [[ "${CFG[FORTICLIENT_ADDR_MODE]}" == mode-config ]] && modecfg=1
+  # dh_group (int): o primeiro grupo da lista da fase 1. dh_groups_new (string): a
+  # lista inteira normalizada a espacos, que e o que o iked_conf_gen_config_file le
+  # (sec. 20.4a; o separador de uma lista com >1 grupo ainda nao foi validado ao vivo).
+  local -a p1g; p1g=(${(s:,:)${CFG[FORTICLIENT_P1_DHGROUP]//[[:space:]]/,}})
+  local dh_first="${p1g[1]}" dh_list="${p1g[*]}"
   reply=(
     "vpnname=${CFG[FORTICLIENT_VPNNAME]}" "server=$server"
     auth_method=0 cert_storage=0 adv_settings_enabled=1
-    ike_version=2 ike_eap_method=0 external_browser=$ext fido_auth=0
+    "ike_version=${CFG[FORTICLIENT_IKE_VERSION]}" ike_eap_method=0 external_browser=$ext fido_auth=0
     sso_enabled=$sso "ike_saml_port=${CFG[FORTICLIENT_SAML_PORT]}"
-    exg_mode=aggressive dh_group=20 dh_groups_new=20 "proposals=AES128|SHA1,AES256|SHA256"
-    key_life=86400 dpd_enabled=1 natt_enabled=1 sase_mode_enabled=0 transport_mode=0
-    udp_port=4500 tcp_port=443 vip_enabled=1 mode_cfg_enabled=1
-    "p2_proposals=AES128|SHA1,AES256|SHA256" p2_dh_group=20 p2_key_life=43200
-    p2_key_life_kbytes=5120 p2_replay_detection_enabled=0 p2_pfs_enabled=1
+    "exg_mode=${CFG[FORTICLIENT_IKE_MODE]}" dh_group=$dh_first "dh_groups_new=$dh_list"
+    "proposals=${CFG[FORTICLIENT_P1_PROPOSALS]}"
+    "key_life=${CFG[FORTICLIENT_P1_LIFETIME]}" dpd_enabled=$dpd natt_enabled=$natt sase_mode_enabled=0 transport_mode=0
+    udp_port=4500 tcp_port=443 vip_enabled=1 mode_cfg_enabled=$modecfg
+    "p2_proposals=${CFG[FORTICLIENT_P2_PROPOSALS]}" "p2_dh_group=${CFG[FORTICLIENT_P2_DHGROUP]}"
+    "p2_key_life=${CFG[FORTICLIENT_P2_LIFETIME_SEC]}" "p2_key_life_kbytes=${CFG[FORTICLIENT_P2_LIFETIME_KB]}"
+    p2_replay_detection_enabled=0 p2_pfs_enabled=$pfs
   )
+  # Local ID (fase 1): so vai quando definido; vazio => campo a zero (sem srcid).
+  [[ -n "${CFG[FORTICLIENT_P1_LOCALID]}" ]] && reply+=("local_id=${CFG[FORTICLIENT_P1_LOCALID]}")
+  # Enderecamento manual: so quando ADDR_MODE=manual e com IP definido. O campo
+  # remote_net_addr (0x4bcc) e uma string; quando ha mascara junta-se "IP MASK"
+  # (formato das linhas de rede do iked). O offset exato e a semantica deste modo
+  # ainda NAO foram validados ao vivo (sec. 13.3/36): mode-config e o caminho provado.
+  if [[ "${CFG[FORTICLIENT_ADDR_MODE]}" == manual && -n "${CFG[FORTICLIENT_ADDR_IP]}" ]]; then
+    local addr="${CFG[FORTICLIENT_ADDR_IP]}"
+    [[ -n "${CFG[FORTICLIENT_ADDR_MASK]}" ]] && addr="$addr ${CFG[FORTICLIENT_ADDR_MASK]}"
+    reply+=("remote_net_addr=$addr")
+  fi
   if [[ "${CFG[FORTICLIENT_XAUTH]}" == yes ]]; then
     # Opcao A: o preflight do up ja garantiu o user.
     # No modo simulado o user sai redigido (D4); no real vai o FORTICLIENT_USER,
@@ -589,6 +747,20 @@ fct_fields() {
   else
     reply+=(xauth_enabled=0)   # opcao B: o fctctld nao pede credenciais
   fi
+}
+
+# Lista ordenada de gateways de um perfil (0.18.0, #14): o principal
+# (FORTICLIENT_SERVER) seguido dos extra de FORTICLIENT_SERVERS (espaco/virgula),
+# sem repetidos, cada um como host[:porta]. O `up` tenta-os por esta ordem.
+fct_gateways() {
+  reply=()
+  local -A seen
+  local g primary="${CFG[FORTICLIENT_SERVER]}"
+  [[ -n "$primary" ]] && { reply+=("$primary"); seen[$primary]=1 }
+  for g in ${(s:,:)${CFG[FORTICLIENT_SERVERS]//[[:space:]]/,}}; do
+    [[ -z "$g" || -n "${seen[$g]:-}" ]] && continue
+    seen[$g]=1; reply+=("$g")
+  done
 }
 
 fct_msgtype() {
@@ -904,6 +1076,16 @@ fct_dispatch() {
       print -r -- "  psk:        do Keychain no modo real (servico ${CFG[FORTICLIENT_PSK_SERVICE]}, conta $(fct_kc_account PSK)${CFG[FORTICLIENT_PSK_KEYCHAIN]:+, keychain ${CFG[FORTICLIENT_PSK_KEYCHAIN]}}); aqui vazia, o Keychain nao e lido"
     else
       print -r -- "  psk:        nenhuma (FORTICLIENT_PSK_FROM_KEYCHAIN=no)"
+    fi
+    # Protocolo IKE/IPsec do perfil (0.18.0, #14).
+    local addrdesc="mode-config (gateway atribui)"
+    [[ "${CFG[FORTICLIENT_ADDR_MODE]}" == manual ]] && addrdesc="manual (${CFG[FORTICLIENT_ADDR_IP]:-sem IP}${CFG[FORTICLIENT_ADDR_MASK]:+ ${CFG[FORTICLIENT_ADDR_MASK]}})"
+    print -r -- "  ike:        v${CFG[FORTICLIENT_IKE_VERSION]} modo ${CFG[FORTICLIENT_IKE_MODE]}; enderecamento $addrdesc"
+    print -r -- "  phase1:     ${CFG[FORTICLIENT_P1_PROPOSALS]}; DH ${CFG[FORTICLIENT_P1_DHGROUP]}; keylife ${CFG[FORTICLIENT_P1_LIFETIME]}s; DPD ${CFG[FORTICLIENT_P1_DPD]}; NAT-T ${CFG[FORTICLIENT_P1_NATT]}${CFG[FORTICLIENT_P1_LOCALID]:+; local-id ${CFG[FORTICLIENT_P1_LOCALID]}}"
+    print -r -- "  phase2:     ${CFG[FORTICLIENT_P2_PROPOSALS]}; DH ${CFG[FORTICLIENT_P2_DHGROUP]}; keylife ${CFG[FORTICLIENT_P2_LIFETIME_SEC]}s/${CFG[FORTICLIENT_P2_LIFETIME_KB]}KB; PFS ${CFG[FORTICLIENT_P2_PFS]}"
+    local -a gws; fct_gateways; gws=("${reply[@]}")
+    if (( ${#gws} > 1 )); then
+      print -r -- "  gateways:   ${#gws} (failover por ordem): ${(j:, :)gws}; este pacote usa ${gws[1]%%:*}"
     fi
   else
     print -r -- "  corpo:      server (128 bytes); pacote $FCT_DISCONNECT_SIZE bytes (sec. 12.3)"
@@ -1303,16 +1485,19 @@ profile_list() {
     fi
     return $EX_OK
   fi
-  local p mark be srv
+  local p mark be srv desc
   print -r -- "PERFIS (* = ativo):"
   for p in ${(o)profs}; do
     mark=" "; [[ "$p" == "$active" ]] && mark="*"
     be=$(grep -E '^[[:space:]]*BACKEND=' "$PROFILE_DIR/$p" 2>/dev/null | tail -n1 | sed 's/^[^=]*=//;s/^["'\'']//;s/["'\'']$//')
+    desc=""
     case "$be" in
-      forticlient) srv=$(grep -E '^[[:space:]]*FORTICLIENT_SERVER=' "$PROFILE_DIR/$p" 2>/dev/null | tail -n1 | sed 's/^[^=]*=//') ;;
+      forticlient)
+        srv=$(grep -E '^[[:space:]]*FORTICLIENT_SERVER=' "$PROFILE_DIR/$p" 2>/dev/null | tail -n1 | sed 's/^[^=]*=//')
+        desc=$(grep -E '^[[:space:]]*FORTICLIENT_DESCRIPTION=' "$PROFILE_DIR/$p" 2>/dev/null | tail -n1 | sed 's/^[^=]*=//') ;;
       *)           srv="" ;;
     esac
-    printf '%s %-20s %-12s %s\n' "$mark" "$p" "${be:-?}" "$srv"
+    printf '%s %-20s %-12s %s%s\n' "$mark" "$p" "${be:-?}" "$srv" "${desc:+  -- $desc}"
   done
   [[ -n "$active" && ! -f "$PROFILE_DIR/$active" ]] && warn "perfil ativo '$active' nao existe (corrija com 'vpn profile use <nome>')"
   return $EX_OK
@@ -1822,25 +2007,50 @@ cmd_up() {
     die $EX_CONFLICT "o FortiClient ja tem um tunel ativo ($FCT_DETAIL); desligue-o no app antes de 'vpn up'"
   fi
 
-  info "a ligar via $(be label) (timeout ${CFG[CONNECT_TIMEOUT]}s)"
-  local t0=$SECONDS left
-  FCT_PREP_SECS=0
-  if [[ "$st" != Connecting ]]; then
-    be start || die $EX_ERROR "o backend recusou o pedido de ligacao"
-  fi
-  # O start pode ter ficado a escutar o resultado (forticlient real, 0.10.0):
-  # o timeout e do `up` inteiro, nao de cada fase. A espera pelo login SSO no
-  # browser (0.14.0) nao conta: tem o seu proprio FORTICLIENT_SAML_TIMEOUT.
-  left=$(( CFG[CONNECT_TIMEOUT] - (SECONDS - t0 - FCT_PREP_SECS) ))
-  (( left < 1 )) && left=1
-  LAST_STATE=""
-  wait_for_connect "$left"
-  case $? in
-    0) ;;
-    1) die $EX_TIMEOUT "nao ligou em ${CFG[CONNECT_TIMEOUT]}s (ultimo estado: ${LAST_STATE:-?}); a tentativa pode continuar, use 'vpn down' para cancelar" ;;
-    2) be cancel; die $EX_ERROR "a tentativa de ligacao falhou (voltou a Disconnected; ver $LOG_FILE)" ;;
-    3) be cancel; die $EX_ERROR "o backend nao comecou a ligar em ${START_GRACE}s (credenciais no Keychain? ver Consola)" ;;
-  esac
+  # Gateways a tentar, por ordem (0.18.0, #14). Um backend que exponha `gateways`
+  # (forticlient: FORTICLIENT_SERVER + FORTICLIENT_SERVERS) e percorrido com
+  # failover: cada gateway recebe uma tentativa completa (start + espera). Um
+  # backend sem `gateways`, ou um perfil com um so, faz uma tentativa, como antes.
+  local -a gws
+  if be_has gateways; then gws=("${(@f)$(be gateways)}"); gws=(${gws:#}); fi
+  (( ${#gws} )) || gws=("")
+  local gcount=${#gws} gi=0 gw rc t0 left st2
+  for gw in "${gws[@]}"; do
+    (( gi++ ))
+    FCT_ATTEMPT_GATEWAY=$gw
+    if (( gcount > 1 )); then
+      info "a ligar via $(be label), gateway $gi/$gcount: ${gw:-${CFG[FORTICLIENT_SERVER]%%:*}} (timeout ${CFG[CONNECT_TIMEOUT]}s)"
+    else
+      info "a ligar via $(be label) (timeout ${CFG[CONNECT_TIMEOUT]}s)"
+    fi
+    t0=$SECONDS
+    FCT_PREP_SECS=0
+    st2=$(be state)
+    if [[ "$st2" != Connecting ]]; then
+      be start || die $EX_ERROR "o backend recusou o pedido de ligacao"
+    fi
+    # O start pode ter ficado a escutar o resultado (forticlient real, 0.10.0):
+    # o timeout e de cada tentativa de gateway, nao de cada fase. A espera pelo
+    # login SSO no browser (0.14.0) nao conta: tem o seu FORTICLIENT_SAML_TIMEOUT.
+    left=$(( CFG[CONNECT_TIMEOUT] - (SECONDS - t0 - FCT_PREP_SECS) ))
+    (( left < 1 )) && left=1
+    LAST_STATE=""
+    wait_for_connect "$left"; rc=$?
+    (( rc == 0 )) && break
+    # Este gateway falhou. Se ha mais, cancela esta tentativa e passa ao proximo.
+    if (( gi < gcount )); then
+      be cancel
+      warn "gateway ${gw:-principal} nao ligou (estado ${LAST_STATE:-?}); a tentar o proximo"
+      continue
+    fi
+    # Ultimo (ou unico) gateway: erro definitivo, com a mesma semantica de sempre.
+    local suf=""; (( gcount > 1 )) && suf=" (ultimo de $gcount gateways)"
+    case $rc in
+      1) die $EX_TIMEOUT "nao ligou em ${CFG[CONNECT_TIMEOUT]}s$suf (ultimo estado: ${LAST_STATE:-?}); a tentativa pode continuar, use 'vpn down' para cancelar" ;;
+      2) be cancel; die $EX_ERROR "a tentativa de ligacao falhou (voltou a Disconnected; ver $LOG_FILE)$suf" ;;
+      3) be cancel; die $EX_ERROR "o backend nao comecou a ligar em ${START_GRACE}s (credenciais no Keychain? ver Consola)$suf" ;;
+    esac
+  done
   info "ligado"
   be post_up
   post_checks || die $EX_CHECK "$CHECK_FAILED_MSG"

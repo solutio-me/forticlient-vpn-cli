@@ -423,6 +423,65 @@ ou do root e não ter escrita para grupo/outros. Credenciais ficam no Keychain.
 **Nota (§18.2):** o `fctctld` desiste sozinho se a Phase 1 não subir em 123 s
 e limpa a ligação, aconteça o que acontecer ao nosso socket.
 
+### Advanced Settings: protocolo IKE/IPsec (0.18.0, #14)
+
+Até à 0.17.0 o CONNECT levava sempre os valores do único perfil validado ao vivo
+(`example-vpn`). Desde a 0.18.0 cada perfil escolhe o seu protocolo, como no
+"Advanced Settings" do FortiClient. **Os valores por omissão são exatamente os
+desse perfil**: um perfil que não mexa nestas chaves monta um CONNECT
+byte-a-byte igual ao da 0.17.0.
+
+VPN Settings:
+- `FORTICLIENT_IKE_VERSION` — `1` ou `2` (omissão `2`).
+- `FORTICLIENT_IKE_MODE` — `main` ou `aggressive` (omissão `aggressive`).
+- `FORTICLIENT_ADDR_MODE` — `mode-config` (o gateway atribui o endereço, omissão)
+  ou `manual`. Com `manual`, `FORTICLIENT_ADDR_IP` (e opcionalmente
+  `FORTICLIENT_ADDR_MASK`) definem o endereço; `mode_cfg_enabled` vai a 0.
+  **O modo manual foi testado ao vivo (2026-12-16) e NÃO estabeleceu túnel**
+  contra um gateway que exige mode-config: o SA_INIT e o SAML passaram, mas a
+  ligação falhou no IKE_AUTH final (o `iked` negociou os selectors `0.0.0.0/0` de
+  sempre). Use `mode-config` — o caminho provado — salvo contra um gateway
+  configurado para endereçamento estático (docs/re-fctctld.md §37.5).
+
+Phase 1 (IKE SA):
+- `FORTICLIENT_P1_PROPOSALS` — lista `ENC|AUTH` separada por vírgula, ex.:
+  `AES128|SHA1,AES256|SHA256`.
+- `FORTICLIENT_P1_DHGROUP` — um grupo DH (1–32) ou uma lista por espaço/vírgula,
+  ex.: `20` ou `20 14 5`. O primeiro grupo vai no inteiro `dh_group`; a lista
+  inteira vai na string `dh_groups_new`, que é o que o `iked` lê (§20.4a; o
+  separador de uma lista com mais de um grupo ainda não foi validado ao vivo).
+  Validado ao vivo (2026-12-16): o cliente transmite exatamente o grupo do perfil
+  e o gateway impõe o seu — DH 14 foi recusado, DH 20 aceite (docs §37.5).
+- `FORTICLIENT_P1_LIFETIME` — Key Life da fase 1, em segundos (120–604800).
+- `FORTICLIENT_P1_LOCALID` — Local ID (opcional). Vazio = sem linha `srcid`; com
+  valor, o `iked` emite `srcid "<valor>"` (§20.4a — leitor confirmado).
+- `FORTICLIENT_P1_DPD`, `FORTICLIENT_P1_NATT` — Dead Peer Detection e NAT
+  Traversal (`yes`/`no`).
+
+Phase 2 (IPsec SA):
+- `FORTICLIENT_P2_PROPOSALS`, `FORTICLIENT_P2_DHGROUP` — como na fase 1 (DH é um
+  só grupo).
+- `FORTICLIENT_P2_LIFETIME_SEC` (segundos) e `FORTICLIENT_P2_LIFETIME_KB`
+  (KBytes; `0` = desligado).
+- `FORTICLIENT_P2_PFS` — Perfect Forward Secrecy (`yes`/`no`).
+
+Gateways e metadados:
+- `FORTICLIENT_SERVERS` — gateways redundantes (`host[:porta]`, separados por
+  espaço/vírgula). O `up` **tenta-os por ordem** (failover), a seguir ao
+  `FORTICLIENT_SERVER` principal: cada gateway recebe uma tentativa completa
+  (CONNECT + espera do túnel) e o primeiro que ligar vence; se um falha, o `up`
+  cancela e passa ao próximo. A struct do CONNECT só tem um campo `server`, por
+  isso a redundância é o CLI a percorrer a lista, enviando um CONNECT por gateway.
+  (O failover contra um **segundo gateway real** ainda não foi validado ao vivo —
+  faz parte da ronda de validação do #14; com SAML, o login é feito contra o
+  gateway principal.)
+- `FORTICLIENT_DESCRIPTION` — descrição livre do perfil (uma linha, até 200
+  caracteres). Metadado local, mostrado em `vpn profile list`; não entra no
+  CONNECT.
+
+O modo simulado (`vpn up`, código 11) mostra o protocolo escolhido (linhas
+`ike:`, `phase1:`, `phase2:`, e `gateways:` quando há mais do que um).
+
 ### PSK no Keychain (0.12.0)
 
 Com o grupo DH 20 (0.11.0), o gateway passou a responder ao IKE_SA_INIT. A
