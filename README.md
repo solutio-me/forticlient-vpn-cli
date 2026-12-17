@@ -22,10 +22,11 @@ códigos de saída claros, saída opcional em JSON.
 
 ```sh
 brew tap solutio-me/vpn
+brew trust solutio-me/vpn   # Homebrew pede confiança explícita em taps de terceiros
 brew install vpn
 ```
 
-(ou, num passo: `brew install solutio-me/vpn/vpn`)
+(`brew trust` é pedido uma vez por tap, a partir do Homebrew 7.)
 
 ### Manual
 
