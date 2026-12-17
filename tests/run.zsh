@@ -6,7 +6,7 @@
 # forticlient e testado contra um socket armadilha: nunca o socket real.
 emulate -L zsh
 here=${0:A:h}
-VPN=$here/../bin/vpn
+VPN=$here/../bin/fctvpn
 T=$(mktemp -d "${TMPDIR:-/tmp}/vpn-cli-test.XXXXXX"); T=${T:A}
 # Higiene do Keychain: se a suite morrer a meio, o keychain de teste e apagado antes do rm.
 KC=''
@@ -1144,7 +1144,7 @@ HP=$(hpid); for i in {1..40}; do kill -0 ${HP:-999999} 2>/dev/null || break; sle
 # 0.14.7: dois `up` em paralelo deixavam dois processos e um so registo (orfao).
 reset_fake; n0=$(mock_n); scn reply=$(ev 1),$(ev 8),$(ev 2) gap=1 action=fd tunnel=up
 par=(); for k in 1 2; do ( RSOCK=$MOCK realx $VPN up -t 20 > $T/par$k 2>&1; print -r -- $? > $T/par$k.rc ) & par+=($!); done; wait $par
-[[ "$(sort -n $T/par1.rc $T/par2.rc | tr '\n' ' ')" == "0 7 " ]] && grep -q "outro 'vpn up' a decorrer" $T/par1 $T/par2 && ok "dois up em paralelo: um liga, o outro sai com 7" || ko "up em paralelo" "$(cat $T/par?.rc $T/par1 $T/par2)"
+[[ "$(sort -n $T/par1.rc $T/par2.rc | tr '\n' ' ')" == "0 7 " ]] && grep -q "outro 'fctvpn up' a decorrer" $T/par1 $T/par2 && ok "dois up em paralelo: um liga, o outro sai com 7" || ko "up em paralelo" "$(cat $T/par?.rc $T/par1 $T/par2)"
 [[ "$(mock_n)" == $(( n0 + 1 )) ]] && ok "dois up em paralelo: um so envio" || ko "envios: $(( $(mock_n) - n0 ))"
 HP=$(hpid); [[ "$(holds | grep -vxF -- "${HOLDS0:-nenhum}")" == "$HP" ]] && ok "dois up em paralelo: um so processo, o registado" || ko "processos hold" "$(holds) / $HP"
 # O SIGTERM termina-o mesmo que o `up` tenha corrido com o TERM ignorado.
@@ -1996,7 +1996,7 @@ unset VPN_CLI_CONFIG
 export VPN_CLI_HOME=$PH VPN_CLI_FCT_HOME=$T
 reset_fake
 
-expect "profile list (vazio) -> 0"        0 $VPN profile list; contains "sugere criar" "vpn profile create"
+expect "profile list (vazio) -> 0"        0 $VPN profile list; contains "sugere criar" "fctvpn profile create"
 expect "profile (sem sub) = list -> 0"     0 $VPN profile
 expect "profile sub desconhecido -> 2"     2 $VPN profile xpto
 expect "profile use inexistente -> 3"      3 $VPN profile use nada

@@ -1,21 +1,27 @@
-# vpn
+# FortiClient CLI by Solutio
 
-CLI para **macOS** que liga, desliga e consulta uma VPN **FortiClient** por
+`fctvpn` — CLI para **macOS** que liga, desliga e consulta uma VPN **FortiClient** por
 comando — com vários perfis, isolamento de segredos no Keychain e um assistente
 interativo para criar perfis. Pensado para automação: um comando para cada ação,
 códigos de saída claros, saída opcional em JSON.
 
-> O `vpn` controla um perfil que já existe no FortiClient, falando com o serviço
+> O `fctvpn` controla um perfil que já existe no FortiClient, falando com o serviço
 > de controlo local dele. Não substitui o FortiClient nem fala diretamente com o
 > gateway; orquestra a ligação e verifica-a.
 
 > O pacote (repo e fórmula Homebrew) chama-se `forticlient-vpn-cli`; o comando
-> instalado continua a ser `vpn`.
+> instalado chama-se `fctvpn`.
+
+> **Mudança incompatível na 0.20.0:** o comando passou a chamar-se `fctvpn`
+> (antes `vpn`). Quem instalou a `0.19.0` deve correr `brew upgrade
+> forticlient-vpn-cli` e passar a invocar `fctvpn`; o antigo `vpn` deixa de ser
+> instalado. Se tinha scripts ou aliases a chamar `vpn`, atualize-os (ou crie um
+> alias seu: `alias vpn=fctvpn`).
 
 ## Requisitos
 
 - macOS com `zsh` (o interpretador por omissão).
-- **Command Line Tools do Xcode** (`swiftc`): o `vpn` compila um pequeno auxiliar
+- **Command Line Tools do Xcode** (`swiftc`): o `fctvpn` compila um pequeno auxiliar
   Swift no primeiro uso. Instale com `xcode-select --install` se faltar.
 - O FortiClient instalado, com o perfil de VPN a controlar.
 
@@ -35,19 +41,19 @@ brew install forticlient-vpn-cli
 
 ```sh
 git clone https://github.com/solutio-me/forticlient-vpn-cli.git
-ln -s "$PWD/forticlient-vpn-cli/bin/vpn" /usr/local/bin/vpn   # ou outro diretório no seu PATH
+ln -s "$PWD/forticlient-vpn-cli/bin/fctvpn" /usr/local/bin/fctvpn   # ou outro diretório no seu PATH
 ```
 
-O `bin/vpn` localiza o auxiliar em `libexec/fct-msg.swift` relativo a si próprio;
+O `bin/fctvpn` localiza o auxiliar em `libexec/fct-msg.swift` relativo a si próprio;
 mantenha a estrutura `bin/` + `libexec/`.
 
 ## Começar
 
 ```sh
-vpn profile create -i trabalho   # assistente: pergunta cada opção do perfil
-vpn up                           # liga o perfil ativo e espera por "Connected"
-vpn status                       # estado atual (+ deteção do túnel)
-vpn down                         # desliga
+fctvpn profile create -i trabalho   # assistente: pergunta cada opção do perfil
+fctvpn up                           # liga o perfil ativo e espera por "Connected"
+fctvpn status                       # estado atual (+ deteção do túnel)
+fctvpn down                         # desliga
 ```
 
 Por omissão um perfil é criado em **modo simulado** (`FORTICLIENT_MODE=dry-run`):
@@ -57,12 +63,12 @@ os comandos mostram o que fariam e saem com o código 11, sem enviar nada. Ponha
 ## Comandos
 
 ```
-vpn up     [-p NOME] [-t|--timeout SEG] [-q]   liga e espera por "Connected"; verifica rota e DNS
-vpn down   [-p NOME] [-t|--timeout SEG] [-q]   desliga e espera por "Disconnected"
-vpn status [-p NOME] [--json] [-q]             estado do backend + deteção do túnel
-vpn config [-p NOME]                           valida e mostra a configuração efetiva
-vpn version
-vpn help | -h | --help
+fctvpn up     [-p NOME] [-t|--timeout SEG] [-q]   liga e espera por "Connected"; verifica rota e DNS
+fctvpn down   [-p NOME] [-t|--timeout SEG] [-q]   desliga e espera por "Disconnected"
+fctvpn status [-p NOME] [--json] [-q]             estado do backend + deteção do túnel
+fctvpn config [-p NOME]                           valida e mostra a configuração efetiva
+fctvpn version
+fctvpn help | -h | --help
 ```
 
 `-p NOME` escolhe o perfil só para aquele comando; sem `-p` usa-se o perfil ativo.
@@ -74,14 +80,14 @@ Cada ligação é um **perfil** nomeado em `~/.config/vpn-cli/profiles/<nome>` (
 o indicado com `-p`.
 
 ```sh
-vpn profile list                     # lista os perfis (* marca o ativo)
-vpn profile create <nome> [-i] [--use] [CHAVE=valor ...]
-vpn profile edit <nome> [CHAVE=valor ...]   # sem chaves abre o $EDITOR
-vpn profile use <nome>               # define o perfil ativo
-vpn profile show [<nome>]            # configuração efetiva (o utilizador aparece redigido)
-vpn profile current                  # nome do perfil ativo
-vpn profile rm <nome> [-f]           # apaga um perfil
-vpn profile migrate                  # converte um ~/.config/vpn-cli/config legado no perfil "default"
+fctvpn profile list                     # lista os perfis (* marca o ativo)
+fctvpn profile create <nome> [-i] [--use] [CHAVE=valor ...]
+fctvpn profile edit <nome> [CHAVE=valor ...]   # sem chaves abre o $EDITOR
+fctvpn profile use <nome>               # define o perfil ativo
+fctvpn profile show [<nome>]            # configuração efetiva (o utilizador aparece redigido)
+fctvpn profile current                  # nome do perfil ativo
+fctvpn profile rm <nome> [-f]           # apaga um perfil
+fctvpn profile migrate                  # converte um ~/.config/vpn-cli/config legado no perfil "default"
 ```
 
 - O primeiro perfil criado fica logo ativo; `create --use` força outro a ativo.
@@ -90,7 +96,7 @@ vpn profile migrate                  # converte um ~/.config/vpn-cli/config lega
 
 ### Assistente interativo (`-i`)
 
-`vpn profile create -i <nome>` pergunta **cada** opção do perfil, uma a uma, com
+`fctvpn profile create -i <nome>` pergunta **cada** opção do perfil, uma a uma, com
 o valor por omissão pré-preenchido (**Enter** aceita). Cada resposta é validada
 na hora; um valor inválido é reperguntado. No fim mostra um resumo e pede
 confirmação antes de gravar. Os **segredos nunca são pedidos** no assistente: só
@@ -98,7 +104,7 @@ se guardam referências ao Keychain (serviço/conta) — se optar por criar a en
 na hora, é o próprio `security` que pede o segredo, sem eco nem registo.
 
 ```text
-$ vpn profile create -i trabalho
+$ fctvpn profile create -i trabalho
 Assistente de criacao do perfil 'trabalho' (Enter aceita o valor por omissao).
 ...
   Nome da ligacao (VPN name) (FORTICLIENT_VPNNAME) [vazio]: trabalho-vpn
@@ -114,7 +120,7 @@ e gateways redundantes, autenticação (password ou SSO/SAML), XAuth, tempos, e 
 parâmetros do "Advanced Settings" do FortiClient (IKE version, modo, endereçamento,
 Phase 1/2 — propostas, grupos DH, key life, PFS, DPD, NAT-T).
 
-`vpn config` valida o perfil e mostra a configuração efetiva (o nome de utilizador
+`fctvpn config` valida o perfil e mostra a configuração efetiva (o nome de utilizador
 aparece sempre redigido).
 
 ### Segredos no Keychain
@@ -134,7 +140,7 @@ security add-generic-password -s vpn-cli-forticlient-password -a <perfil> -w
 
 ### SSO / SAML
 
-Com `FORTICLIENT_AUTH=saml`, o `vpn` faz o fluxo de SSO pelo browser do sistema
+Com `FORTICLIENT_AUTH=saml`, o `fctvpn` faz o fluxo de SSO pelo browser do sistema
 (escuta em `127.0.0.1`, abre o URL de login do gateway e recolhe o token). Exige
 `FORTICLIENT_XAUTH=yes`. Veja as chaves `FORTICLIENT_SAML_*` em `config.example`.
 

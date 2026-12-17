@@ -1,5 +1,5 @@
 #!/bin/zsh
-# vpn: liga, desliga e consulta a VPN por comando (macOS).
+# fctvpn: liga, desliga e consulta a VPN por comando (macOS).
 #
 # Backend (BACKEND no ficheiro de configuracao, ver README.md):
 #   forticlient  perfil do FortiClient, via o socket de controlo dele
@@ -15,7 +15,7 @@ umask 077
 zmodload zsh/system      # zsystem flock: um so `up` de cada vez
 zmodload zsh/datetime    # EPOCHREALTIME, para o request_id
 
-readonly VPN_CLI_VERSION="0.19.0"
+readonly VPN_CLI_VERSION="0.20.0"
 
 # --- Codigos de saida (documentados no README) -----------------------------
 readonly EX_OK=0            # sucesso / ligado (status)
@@ -158,7 +158,7 @@ readonly CFG_KEYCHAIN_REF_KEYS=(FORTICLIENT_PSK_FROM_KEYCHAIN FORTICLIENT_PSK_SE
 #   be_<nome>_dry_run          devolve 0 se o backend esta em modo simulado: `up`/`down`
 #                              chamam start/stop uma vez (que so mostram o que fariam)
 #                              e saem com $EX_DRYRUN, sem esperar nem verificar
-#   be_<nome>_cmd_<sub> [args] subcomando proprio: `vpn <sub> ...` (ex. `vpn fcprofile`)
+#   be_<nome>_cmd_<sub> [args] subcomando proprio: `fctvpn <sub> ...` (ex. `fctvpn fcprofile`)
 #   be_<nome>_owns_forticlient devolve 0 se o backend controla o proprio tunel do
 #                              FortiClient: `status` nao avisa de "dois tuneis"
 #                              quando o tunel detetado e o deste backend
@@ -453,7 +453,7 @@ typeset -gi FCT_UP_LOCKED=0
 be_forticlient_start() {
   if ! be_forticlient_dry_run; then
     (( FCT_UP_LOCKED )) || { fct_up_lock; FCT_UP_LOCKED=1 }
-    if [[ "$(be_forticlient_state)" == Connected ]]; then info "ja ligado por outro 'vpn up'"; return 0; fi
+    if [[ "$(be_forticlient_state)" == Connected ]]; then info "ja ligado por outro 'fctvpn up'"; return 0; fi
   fi
   fct_dispatch connect
 }
@@ -464,7 +464,7 @@ fct_up_lock() {
   local f="$CACHE_DIR/fct-up.lock"
   [[ -e "$f" || -L "$f" ]] || ( umask 077; : >> "$f" )
   [[ -f "$f" ]] && fct_owned_private "$f" || die $EX_BACKEND "ficheiro de lock inseguro: $f; nada enviado"
-  zsystem flock -t 0 "$f" 2>/dev/null || die $EX_CONFLICT "ja ha outro 'vpn up' a decorrer; espere que termine; nada enviado"
+  zsystem flock -t 0 "$f" 2>/dev/null || die $EX_CONFLICT "ja ha outro 'fctvpn up' a decorrer; espere que termine; nada enviado"
 }
 # O estado so tem Connected/Disconnected (nao ha "a ligar"): com SAML o tunel so
 # aparece depois da autenticacao no browser. Graca 0 = sem graca: so o timeout
@@ -497,7 +497,7 @@ be_forticlient_post_up() {
     if (( ${#r} )); then info "tunel: $t; ${#r} rotas por ele: ${(j:, :)r[1,8]}$( (( ${#r} > 8 )) && print -n ', ...')"
     else warn "tunel: $t, mas nenhuma rota sai por ele: os recursos da VPN podem nao estar acessiveis"; fi
   fi
-  fct_holder_pid || warn "nenhum processo mantem a ligacao de controlo ao fctctld: o tunel pode cair dentro de segundos (confirme com 'vpn status')"
+  fct_holder_pid || warn "nenhum processo mantem a ligacao de controlo ao fctctld: o tunel pode cair dentro de segundos (confirme com 'fctvpn status')"
 }
 
 # --- Processo que mantem o fd de controlo aberto (0.14.6, sec. 36) -------------
@@ -533,8 +533,8 @@ be_forticlient_status_text() {
   print -r -- "fonte:       leitura local (o protocolo do FortiClient nao tem mensagem de estado)"
   local t; t=$(fct_our_tunnel) && print -r -- "tunel:       $t (dentro de ${CFG[FORTICLIENT_TUNNEL_NET]})" \
     || print -r -- "tunel:       nenhuma utun em ${CFG[FORTICLIENT_TUNNEL_NET]}"
-  if fct_holder_pid; then print -r -- "controlo:    mantido pelo processo $REPLY (termina com 'vpn down')"
-  elif [[ -n "$t" ]]; then print -r -- "controlo:    sem processo do vpn (ligado pela GUI?)"; fi
+  if fct_holder_pid; then print -r -- "controlo:    mantido pelo processo $REPLY (termina com 'fctvpn down')"
+  elif [[ -n "$t" ]]; then print -r -- "controlo:    sem processo do fctvpn (ligado pela GUI?)"; fi
 }
 be_forticlient_status_json() {
   print -rn -- ",\"dry_run\":$(be_forticlient_dry_run && print true || print false),\"state_source\":\"local\""
@@ -614,7 +614,7 @@ fct_build_dir() {
 fct_compile() {
   local src=$1 dir=$2 rc=0
   command -v swiftc >/dev/null || die $EX_BACKEND "swiftc nao existe (xcode-select --install)"
-  (( QUIET )) || print -ru2 -- "vpn: a compilar o auxiliar fct-msg..."
+  (( QUIET )) || print -ru2 -- "fctvpn: a compilar o auxiliar fct-msg..."
   swiftc -O -o "$dir/fct-msg" -- "$src" >/dev/null 2>&1 </dev/null &
   FCT_CHILD=$!
   wait $FCT_CHILD || rc=$?
@@ -1273,8 +1273,8 @@ fct_reply_map() {
   return 0
 }
 
-# vpn fcprofile [show|apply]: gera o plist do perfil para `fcconfig -o importvpn`
-# (re-fctctld.md sec. 8). NAO confundir com `vpn profile ...`, que gere os perfis
+# fctvpn fcprofile [show|apply]: gera o plist do perfil para `fcconfig -o importvpn`
+# (re-fctctld.md sec. 8). NAO confundir com `fctvpn profile ...`, que gere os perfis
 # nomeados do vpn-cli (ver cmd_profile). Renomeado de `profile` na 0.16.0.
 be_forticlient_cmd_fcprofile() {
   local sub=${1:-show}; (( $# )) && shift
@@ -1294,7 +1294,7 @@ be_forticlient_cmd_fcprofile() {
       log INFO "profile show: plist gerado para ${CFG[FORTICLIENT_VPNNAME]} (sem segredos)"
       ;;
     apply)
-      die $EX_PERM "aplicar o perfil (fcconfig -o importvpn) nao esta autorizado nesta fase; use 'vpn fcprofile show'"
+      die $EX_PERM "aplicar o perfil (fcconfig -o importvpn) nao esta autorizado nesta fase; use 'fctvpn fcprofile show'"
       ;;
     *) die $EX_USAGE "fcprofile: subcomando desconhecido: $sub (show | apply)" ;;
   esac
@@ -1338,7 +1338,7 @@ resolve_config_file() {
       || die $EX_USAGE "nome de perfil invalido: '$SELECTED_PROFILE' (letras, digitos e . _ -, ate 64, nao '.'/'..')"
     CONFIG_FILE="$PROFILE_DIR/$SELECTED_PROFILE"
     [[ -f "$CONFIG_FILE" ]] \
-      || die $EX_CONFIG "perfil '$SELECTED_PROFILE' nao existe (veja 'vpn profile list'; crie com 'vpn profile create $SELECTED_PROFILE')"
+      || die $EX_CONFIG "perfil '$SELECTED_PROFILE' nao existe (veja 'fctvpn profile list'; crie com 'fctvpn profile create $SELECTED_PROFILE')"
     PROFILE_NAME="$SELECTED_PROFILE"
     return 0
   fi
@@ -1346,14 +1346,14 @@ resolve_config_file() {
   if [[ -n "$active" ]]; then
     CONFIG_FILE="$PROFILE_DIR/$active"
     [[ -f "$CONFIG_FILE" ]] \
-      || die $EX_CONFIG "perfil ativo '$active' nao existe (corrija com 'vpn profile use <nome>' ou 'vpn profile list')"
+      || die $EX_CONFIG "perfil ativo '$active' nao existe (corrija com 'fctvpn profile use <nome>' ou 'fctvpn profile list')"
     PROFILE_NAME="$active"
     return 0
   fi
   if [[ -f "$LEGACY_CONFIG" ]]; then
     CONFIG_FILE="$LEGACY_CONFIG"; return 0
   fi
-  die $EX_CONFIG "configuracao nao encontrada: crie um perfil com 'vpn profile create <nome>' (ou copie config.example para $LEGACY_CONFIG)"
+  die $EX_CONFIG "configuracao nao encontrada: crie um perfil com 'fctvpn profile create <nome>' (ou copie config.example para $LEGACY_CONFIG)"
 }
 
 ensure_profile_dir() {
@@ -1376,7 +1376,7 @@ profile_scaffold() {
   local be="${1:-forticlient}" k b skip
   print -r -- "# Perfil vpn-cli (0.16.0). Formato CHAVE=valor, uma por linha; nunca e executado."
   print -r -- "# Segredos (PSK, password) NAO vao aqui: ficam no Keychain (ver README)."
-  print -r -- "# Edite com 'vpn profile edit <nome>' ou 'vpn profile edit <nome> CHAVE=valor ...'."
+  print -r -- "# Edite com 'fctvpn profile edit <nome>' ou 'fctvpn profile edit <nome> CHAVE=valor ...'."
   print -r -- "BACKEND=$be"
   for k in ${(ko)CFG}; do
     [[ "$k" == BACKEND ]] && continue
@@ -1455,7 +1455,7 @@ print_config_effective() {
   done
 }
 
-# vpn profile <sub>: gestao dos perfis nomeados.
+# fctvpn profile <sub>: gestao dos perfis nomeados.
 cmd_profile() {
   local sub="${1:-list}"; (( $# )) && shift
   case "$sub" in
@@ -1479,9 +1479,9 @@ profile_list() {
   if (( ! ${#profs} )); then
     if [[ -f "$LEGACY_CONFIG" ]]; then
       print -r -- "Nenhum perfil nomeado. A usar o config legado: $LEGACY_CONFIG"
-      print -r -- "Migre com 'vpn profile migrate' (passa a perfil 'default')."
+      print -r -- "Migre com 'fctvpn profile migrate' (passa a perfil 'default')."
     else
-      print -r -- "Nenhum perfil. Crie com 'vpn profile create <nome>'."
+      print -r -- "Nenhum perfil. Crie com 'fctvpn profile create <nome>'."
     fi
     return $EX_OK
   fi
@@ -1499,7 +1499,7 @@ profile_list() {
     esac
     printf '%s %-20s %-12s %s%s\n' "$mark" "$p" "${be:-?}" "$srv" "${desc:+  -- $desc}"
   done
-  [[ -n "$active" && ! -f "$PROFILE_DIR/$active" ]] && warn "perfil ativo '$active' nao existe (corrija com 'vpn profile use <nome>')"
+  [[ -n "$active" && ! -f "$PROFILE_DIR/$active" ]] && warn "perfil ativo '$active' nao existe (corrija com 'fctvpn profile use <nome>')"
   return $EX_OK
 }
 
@@ -1530,7 +1530,7 @@ wiz_check() {
     validate_config 2>&1 1>/dev/null
   )
   rc=$?
-  WIZ_ERR="${WIZ_ERR#vpn: }"
+  WIZ_ERR="${WIZ_ERR#fctvpn: }"
   return $rc
 }
 
@@ -1724,13 +1724,13 @@ profile_create() {
     esac
     shift
   done
-  (( ${#rest} )) || die $EX_USAGE "profile create: falta o nome (uso: vpn profile create <nome> [-i|--interactive] [--backend b] [--use] [CHAVE=valor ...])"
+  (( ${#rest} )) || die $EX_USAGE "profile create: falta o nome (uso: fctvpn profile create <nome> [-i|--interactive] [--backend b] [--use] [CHAVE=valor ...])"
   local name="${rest[1]}"; rest=("${rest[@]:1}")
   profile_name_ok "$name" || die $EX_USAGE "nome de perfil invalido: '$name' (letras, digitos e . _ -, ate 64, nao '.'/'..')"
   (( ${BACKENDS[(Ie)$backend]} )) || die $EX_USAGE "backend invalido: '$backend' (${(j:, :)BACKENDS})"
   ensure_profile_dir
   local pf="$PROFILE_DIR/$name"
-  [[ -e "$pf" ]] && die $EX_USAGE "perfil '$name' ja existe (use 'vpn profile edit $name')"
+  [[ -e "$pf" ]] && die $EX_USAGE "perfil '$name' ja existe (use 'fctvpn profile edit $name')"
   collect_overrides "${rest[@]}"
   if (( interactive )); then
     [[ "$backend" == forticlient ]] || die $EX_USAGE "profile create -i: so o backend forticlient tem assistente"
@@ -1758,10 +1758,10 @@ profile_create() {
     write_secure "$ACTIVE_FILE" "$name"$'\n'
     info "perfil ativo agora: '$name'"
   else
-    info "ativo continua '$active'; use 'vpn profile use $name' para trocar"
+    info "ativo continua '$active'; use 'fctvpn profile use $name' para trocar"
   fi
   if ! check_profile_valid "$pf"; then
-    warn "perfil incompleto: ${CHECK_ERR#vpn: }; complete com 'vpn profile edit $name CHAVE=valor ...'"
+    warn "perfil incompleto: ${CHECK_ERR#fctvpn: }; complete com 'fctvpn profile edit $name CHAVE=valor ...'"
   fi
   return $EX_OK
 }
@@ -1771,7 +1771,7 @@ profile_edit() {
   local name=$1; shift
   profile_name_ok "$name" || die $EX_USAGE "nome de perfil invalido: '$name'"
   local pf="$PROFILE_DIR/$name"
-  [[ -f "$pf" ]] || die $EX_CONFIG "perfil '$name' nao existe (crie com 'vpn profile create $name')"
+  [[ -f "$pf" ]] || die $EX_CONFIG "perfil '$name' nao existe (crie com 'fctvpn profile create $name')"
   if (( $# )); then
     collect_overrides "$@"
     local content; content=$(build_profile_content "$(<"$pf")")
@@ -1779,11 +1779,11 @@ profile_edit() {
     info "perfil '$name' atualizado (${#KV_OVERRIDES} chave(s))"
   else
     local ed="${VPN_CLI_EDITOR:-${VISUAL:-${EDITOR:-}}}"
-    [[ -n "$ed" ]] || die $EX_USAGE "nenhum editor definido (\$EDITOR/\$VISUAL); ou passe chaves: vpn profile edit $name CHAVE=valor ..."
+    [[ -n "$ed" ]] || die $EX_USAGE "nenhum editor definido (\$EDITOR/\$VISUAL); ou passe chaves: fctvpn profile edit $name CHAVE=valor ..."
     "${(z)ed}" "$pf" || die $EX_ERROR "o editor saiu com erro; $pf nao foi validado"
     chmod 600 -- "$pf" 2>/dev/null
   fi
-  check_profile_valid "$pf" || warn "perfil '$name' com configuracao invalida: ${CHECK_ERR#vpn: }"
+  check_profile_valid "$pf" || warn "perfil '$name' com configuracao invalida: ${CHECK_ERR#fctvpn: }"
   return $EX_OK
 }
 
@@ -1791,7 +1791,7 @@ profile_use() {
   (( $# )) || die $EX_USAGE "profile use: falta o nome do perfil"
   local name=$1; shift; no_args "$@"
   profile_name_ok "$name" || die $EX_USAGE "nome de perfil invalido: '$name'"
-  [[ -f "$PROFILE_DIR/$name" ]] || die $EX_CONFIG "perfil '$name' nao existe (veja 'vpn profile list')"
+  [[ -f "$PROFILE_DIR/$name" ]] || die $EX_CONFIG "perfil '$name' nao existe (veja 'fctvpn profile list')"
   ensure_profile_dir
   write_secure "$ACTIVE_FILE" "$name"$'\n'
   info "perfil ativo: '$name'"
@@ -1818,7 +1818,7 @@ profile_show() {
   if [[ -n "$name" ]]; then
     profile_name_ok "$name" || die $EX_USAGE "nome de perfil invalido: '$name'"
     CONFIG_FILE="$PROFILE_DIR/$name"
-    [[ -f "$CONFIG_FILE" ]] || die $EX_CONFIG "perfil '$name' nao existe (veja 'vpn profile list')"
+    [[ -f "$CONFIG_FILE" ]] || die $EX_CONFIG "perfil '$name' nao existe (veja 'fctvpn profile list')"
     PROFILE_NAME="$name"
   fi
   load_config
@@ -1858,7 +1858,7 @@ profile_rm() {
   local active; active=$(read_active_profile)
   if [[ "$active" == "$name" ]]; then
     command rm -f -- "$ACTIVE_FILE"
-    warn "era o perfil ativo; nenhum perfil ativo agora (defina com 'vpn profile use <nome>')"
+    warn "era o perfil ativo; nenhum perfil ativo agora (defina com 'fctvpn profile use <nome>')"
   fi
   # 0.16.1: a conta por omissao e o NOME do perfil; antes era o VPNNAME. Mostra a
   # conta efetiva (explicita se definida, senao o nome) e, se diferir, a antiga.
@@ -1905,8 +1905,8 @@ log() {
   fi
 }
 info() { log INFO "$*"; (( QUIET )) || psk_scrub "$*" }
-warn() { log WARN "$*"; print -ru2 -- "vpn: aviso: $(psk_scrub "$*")" }
-die()  { local code=$1; shift; log ERROR "(exit $code) $*"; print -ru2 -- "vpn: $(psk_scrub "$*")"; exit $code }
+warn() { log WARN "$*"; print -ru2 -- "fctvpn: aviso: $(psk_scrub "$*")" }
+die()  { local code=$1; shift; log ERROR "(exit $code) $*"; print -ru2 -- "fctvpn: $(psk_scrub "$*")"; exit $code }
 
 is_uint() { [[ "$1" == <-> ]] }
 no_args() { (( $# == 0 )) || die $EX_USAGE "$CMD: argumento inesperado: $1" }
@@ -2089,7 +2089,7 @@ check_dns() {
   return 1
 }
 
-readonly CHECK_FAILED_MSG="LIGADO (o tunel fica de pe), mas a verificacao configurada (CHECK_ROUTE/DNS_TEST_NAME) falhou; 'vpn down' para desligar"
+readonly CHECK_FAILED_MSG="LIGADO (o tunel fica de pe), mas a verificacao configurada (CHECK_ROUTE/DNS_TEST_NAME) falhou; 'fctvpn down' para desligar"
 post_checks() {
   local ok=0
   check_route || ok=1
@@ -2178,7 +2178,7 @@ cmd_status() {
       fi
     elif (( fct )); then
       print -r -- "FortiClient: tunel ATIVO ($FCT_DETAIL)"
-      [[ "$st" != Disconnected ]] && print -ru2 -- "vpn: aviso: dois tuneis ativos (FortiClient e $(be label)); desligue um deles"
+      [[ "$st" != Disconnected ]] && print -ru2 -- "fctvpn: aviso: dois tuneis ativos (FortiClient e $(be label)); desligue um deles"
     else
       print -r -- "FortiClient: sem tunel ativo"
     fi
@@ -2230,7 +2230,7 @@ cmd_up() {
   fi
 
   if forticlient_active; then
-    die $EX_CONFLICT "o FortiClient ja tem um tunel ativo ($FCT_DETAIL); desligue-o no app antes de 'vpn up'"
+    die $EX_CONFLICT "o FortiClient ja tem um tunel ativo ($FCT_DETAIL); desligue-o no app antes de 'fctvpn up'"
   fi
 
   # Gateways a tentar, por ordem (0.18.0, #14). Um backend que exponha `gateways`
@@ -2272,7 +2272,7 @@ cmd_up() {
     # Ultimo (ou unico) gateway: erro definitivo, com a mesma semantica de sempre.
     local suf=""; (( gcount > 1 )) && suf=" (ultimo de $gcount gateways)"
     case $rc in
-      1) die $EX_TIMEOUT "nao ligou em ${CFG[CONNECT_TIMEOUT]}s$suf (ultimo estado: ${LAST_STATE:-?}); a tentativa pode continuar, use 'vpn down' para cancelar" ;;
+      1) die $EX_TIMEOUT "nao ligou em ${CFG[CONNECT_TIMEOUT]}s$suf (ultimo estado: ${LAST_STATE:-?}); a tentativa pode continuar, use 'fctvpn down' para cancelar" ;;
       2) be cancel; die $EX_ERROR "a tentativa de ligacao falhou (voltou a Disconnected; ver $LOG_FILE)$suf" ;;
       3) be cancel; die $EX_ERROR "o backend nao comecou a ligar em ${START_GRACE}s (credenciais no Keychain? ver Consola)$suf" ;;
     esac
@@ -2329,29 +2329,29 @@ cmd_config() {
 cmd_help() {
   no_args "$@"
   cat <<EOF
-vpn $VPN_CLI_VERSION: liga, desliga e consulta a VPN por comando (macOS)
+fctvpn $VPN_CLI_VERSION: liga, desliga e consulta a VPN por comando (macOS)
 
 Uso:
-  vpn up     [-p NOME] [-t|--timeout SEG] [-q]   liga e espera por "Connected"; verifica rota e DNS
-  vpn down   [-p NOME] [-t|--timeout SEG] [-q]   desliga e espera por "Disconnected"
-  vpn status [-p NOME] [--json] [-q]             estado do backend + deteccao do tunel FortiClient
-  vpn config [-p NOME]                           valida e mostra a configuracao efetiva
-  vpn help | -h | --help                         esta ajuda
-  vpn version
+  fctvpn up     [-p NOME] [-t|--timeout SEG] [-q]   liga e espera por "Connected"; verifica rota e DNS
+  fctvpn down   [-p NOME] [-t|--timeout SEG] [-q]   desliga e espera por "Disconnected"
+  fctvpn status [-p NOME] [--json] [-q]             estado do backend + deteccao do tunel FortiClient
+  fctvpn config [-p NOME]                           valida e mostra a configuracao efetiva
+  fctvpn help | -h | --help                         esta ajuda
+  fctvpn version
 
 Perfis (gerir varias ligacoes):
-  vpn profile list                     lista os perfis (* = ativo)
-  vpn profile create <nome> [-i|--interactive] [--backend b] [--use] [CHAVE=valor ...]
+  fctvpn profile list                     lista os perfis (* = ativo)
+  fctvpn profile create <nome> [-i|--interactive] [--backend b] [--use] [CHAVE=valor ...]
                                        -i: assistente que pergunta cada opcao
-  vpn profile edit <nome> [CHAVE=valor ...]      sem chaves abre o \$EDITOR
-  vpn profile use <nome>               define o perfil ativo
-  vpn profile show [<nome>]            configuracao efetiva do perfil
-  vpn profile current                  nome do perfil ativo
-  vpn profile rm <nome> [-f]           apaga um perfil
-  vpn profile migrate                  config legado -> perfil 'default'
+  fctvpn profile edit <nome> [CHAVE=valor ...]      sem chaves abre o \$EDITOR
+  fctvpn profile use <nome>               define o perfil ativo
+  fctvpn profile show [<nome>]            configuracao efetiva do perfil
+  fctvpn profile current                  nome do perfil ativo
+  fctvpn profile rm <nome> [-f]           apaga um perfil
+  fctvpn profile migrate                  config legado -> perfil 'default'
   -p NOME escolhe o perfil num comando; sem -p usa-se o perfil ativo.
 
-  vpn fcprofile [show|apply]           forticlient: plist do perfil para fcconfig -o importvpn
+  fctvpn fcprofile [show|apply]           forticlient: plist do perfil para fcconfig -o importvpn
 
 Backends: ${(j:, :)BACKENDS}
 Configuracao: $VPN_CLI_HOME  (perfis em $PROFILE_DIR; VPN_CLI_CONFIG forca um ficheiro)
@@ -2386,9 +2386,9 @@ case "$CMD" in
   config)  cmd_config "$@" ;;
   profile) cmd_profile "$@" ;;
   help|-h|--help) cmd_help "$@" ;;
-  version|--version) no_args "$@"; print -r -- "vpn $VPN_CLI_VERSION" ;;
+  version|--version) no_args "$@"; print -r -- "fctvpn $VPN_CLI_VERSION" ;;
   *)
-    # Subcomando proprio de um backend (be_<nome>_cmd_<sub>), ex. `vpn profile`.
+    # Subcomando proprio de um backend (be_<nome>_cmd_<sub>), ex. `fctvpn profile`.
     typeset -a be_cmds
     be_cmds=(${(M)${(k)functions}:#be_*_cmd_$CMD})
     if [[ "$CMD" == [a-z]## ]] && (( ${#be_cmds} )); then
@@ -2396,7 +2396,7 @@ case "$CMD" in
       be_has cmd_$CMD || die $EX_USAGE "o backend ${CFG[BACKEND]} nao tem o subcomando '$CMD'"
       be cmd_$CMD "$@"
     else
-      print -ru2 -- "vpn: comando desconhecido: $CMD (ver 'vpn help')"; exit $EX_USAGE
+      print -ru2 -- "fctvpn: comando desconhecido: $CMD (ver 'fctvpn help')"; exit $EX_USAGE
     fi ;;
 esac
 exit $?

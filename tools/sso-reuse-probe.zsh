@@ -1,10 +1,10 @@
 #!/bin/zsh
 # Sonda (#10): o tokenid do SSO serve para mais do que uma ligacao? LIGA E DESLIGA A
-# VPN REAL: so com o go do CEO e com --liga-a-vpn-real. Nao faz parte do `vpn`.
+# VPN REAL: so com o go do CEO e com --liga-a-vpn-real. Nao faz parte do `fctvpn`.
 #
 #   zsh tools/sso-reuse-probe.zsh --liga-a-vpn-real [--esperas "5 30 60"]   (minutos)
 #
-# Usa as funcoes do bin/vpn sem o alterar. O token vive SO na memoria deste processo:
+# Usa as funcoes do bin/fctvpn sem o alterar. O token vive SO na memoria deste processo:
 # nem Keychain, nem ficheiro, argv, ambiente, log ou ecra; ao sair desaparece.
 #   A  SSO no browser e ligacao (referencia)
 #   B  desliga e volta a ligar com o MESMO token, sem browser
@@ -24,7 +24,7 @@ for w in $PROBE_WAITS; do [[ $w == <0-1440> ]] || { print -ru2 -- "--esperas: mi
 (( PROBE_GO )) || { print -ru2 -- "isto liga e desliga a VPN real; confirme com --liga-a-vpn-real"; exit 2 }
 ulimit -c 0
 PROBE_ROOT=${0:A:h:h}
-eval "$(sed -e '/^# --- main ---/,$d' -e 's|^VPN_CLI_ROOT=.*|VPN_CLI_ROOT=$PROBE_ROOT|' $PROBE_ROOT/bin/vpn)"
+eval "$(sed -e '/^# --- main ---/,$d' -e 's|^VPN_CLI_ROOT=.*|VPN_CLI_ROOT=$PROBE_ROOT|' $PROBE_ROOT/bin/fctvpn)"
 QUIET=0 LAST_STATE= TIMEOUT_OVERRIDE= CMD=sso-probe FCT_PREP_SECS=0
 typeset -a reply PROBE_ROWS
 TOK= TUID= T_ISS=0 NEED_DOWN=0
@@ -32,7 +32,7 @@ TOK= TUID= T_ISS=0 NEED_DOWN=0
 probe_down() { ( FCT_CLEANUP=(); trap 'fct_cleanup' EXIT; cmd_down -q ); }
 probe_end() {
   trap '' INT TERM HUP
-  if (( NEED_DOWN )); then NEED_DOWN=0; probe_down || print -ru2 -- "ATENCAO: nao consegui desligar; corra 'vpn down'"; fi
+  if (( NEED_DOWN )); then NEED_DOWN=0; probe_down || print -ru2 -- "ATENCAO: nao consegui desligar; corra 'fctvpn down'"; fi
   TOK=; TUID=; fct_cleanup
 }
 trap 'probe_end' EXIT
@@ -81,7 +81,7 @@ fct_helper_ensure fresh
 probe_sso
 probe_try "A (referencia)" || { probe_report "INCONCLUSIVO: a ligacao de referencia falhou"; exit 1; }
 if ! probe_try "B (mesmo token, logo)"; then
-  probe_control "NAO REUTILIZAVEL depois de uma ligacao e de um 'vpn down'"; exit 0
+  probe_control "NAO REUTILIZAVEL depois de uma ligacao e de um 'fctvpn down'"; exit 0
 fi
 LAST_OK=$PROBE_AGE
 for w in $PROBE_WAITS; do

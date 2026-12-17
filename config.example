@@ -3,18 +3,18 @@
 # Chaves com PASS/SECRET/PSK/TOKEN/KEY/OTP/COOKIE no nome sao recusadas: use o Keychain.
 #
 # Multi-perfil (0.16.0): a forma recomendada e criar perfis pelo CLI --
-#   vpn profile create <nome>          # cria com estes valores por omissao
-#   vpn profile edit <nome>            # edita (ou: vpn profile edit <nome> CHAVE=valor ...)
-#   vpn profile use <nome>             # escolhe o perfil ativo
+#   fctvpn profile create <nome>          # cria com estes valores por omissao
+#   fctvpn profile edit <nome>            # edita (ou: fctvpn profile edit <nome> CHAVE=valor ...)
+#   fctvpn profile use <nome>             # escolhe o perfil ativo
 # Cada perfil fica em ~/.config/vpn-cli/profiles/<nome> (modo 600) e tem TODAS as
 # chaves abaixo. Este ficheiro serve de referencia das chaves disponiveis.
 #
 # Compatibilidade: um ~/.config/vpn-cli/config unico (anterior a 0.16.0) continua
 # a funcionar. Para o usar assim, copie este molde e proteja-o:
 #   cp config.example ~/.config/vpn-cli/config && chmod 600 ~/.config/vpn-cli/config
-# Depois 'vpn profile migrate' converte-o no perfil 'default'.
+# Depois 'fctvpn profile migrate' converte-o no perfil 'default'.
 
-# Backend: o `vpn` e dedicado ao FortiClient (unico backend desde 0.17.0).
+# Backend: o `fctvpn` e dedicado ao FortiClient (unico backend desde 0.17.0).
 BACKEND=forticlient
 
 # Tempo maximo (segundos) para "Connected" / "Disconnected"
@@ -25,7 +25,7 @@ DISCONNECT_TIMEOUT=20
 # Para ser util, use uma rede ou um endereco que SO exista do lado da VPN, por ex.
 # CHECK_ROUTE=10.20.0.0/16 ou 10.20.0.15/32: a rota tem de sair pela interface do tunel,
 # senao o up sai com 6 (e deixa o tunel de pe). Nunca a faixa da rede local.
-# O `vpn up` mostra as redes que passam pelo tunel (linha "tunel: ...").
+# O `fctvpn up` mostra as redes que passam pelo tunel (linha "tunel: ...").
 CHECK_ROUTE=
 # Endereco a testar; vazio = rede + 1 (10.20.0.1); em /31 e /32, o proprio endereco.
 ROUTE_PROBE_IP=
@@ -52,7 +52,7 @@ FORTICLIENT_SERVER=vpn.example.com
 # espaco ou virgula. O `up` tenta-os por ordem, a seguir ao principal.
 FORTICLIENT_SERVERS=
 # Descricao livre do perfil (opcional): metadado local, aparece em
-# `vpn profile list`. Uma linha, ate 200 caracteres. Nao vai no CONNECT.
+# `fctvpn profile list`. Uma linha, ate 200 caracteres. Nao vai no CONNECT.
 FORTICLIENT_DESCRIPTION=
 # Utilizador, maximo 64 caracteres (a password NUNCA vai aqui: Keychain).
 # Obrigatorio para o `up` com FORTICLIENT_XAUTH=yes (com FORTICLIENT_AUTH=saml e so o recurso)
@@ -65,13 +65,13 @@ FORTICLIENT_P12PATH=
 # Faixa de enderecos que o gateway deste perfil atribui ao tunel: o estado e
 # Connected so com uma utun dentro dela (um tunel de outro perfil nao conta).
 FORTICLIENT_TUNNEL_NET=10.0.0.0/16
-# sso_enabled, ike_saml_port e external_browser do CONNECT, e `vpn profile show`
+# sso_enabled, ike_saml_port e external_browser do CONNECT, e `fctvpn profile show`
 FORTICLIENT_SAML=yes
 FORTICLIENT_SAML_PORT=4433
 FORTICLIENT_EXTERNAL_BROWSER=no
 # Origem da credencial do utilizador na opcao A (0.14.0):
 #   password = (omissao) password do Keychain (FORTICLIENT_PASS_*, abaixo) ou marcador
-#   saml     = SSO pelo browser do sistema (sec. 26-28): o vpn escuta em
+#   saml     = SSO pelo browser do sistema (sec. 26-28): o fctvpn escuta em
 #              127.0.0.1, faz POST https://<servidor>:FORTICLIENT_SAML_PORT/saml_login?,
 #              abre no browser o URL de login devolvido e poe o tokenid na
 #              password; o user leva o fctUID, o mesmo do POST (0.14.5).
@@ -86,7 +86,7 @@ FORTICLIENT_SAML_TIMEOUT=180
 FORTICLIENT_SAML_BACKGROUND=yes
 # Segundos para o gateway responder ao auth_id (1-120).
 FORTICLIENT_SAML_HTTP_TIMEOUT=15
-# Deixe vazio: o vpn calcula o fctUID como o FortiClient (sec. 35): /etc/ems_id.conf,
+# Deixe vazio: o fctvpn calcula o fctUID como o FortiClient (sec. 35): /etc/ems_id.conf,
 # custome_machine_id.conf ou, sem eles, o UUID de hardware do Mac. Vai no POST do
 # saml_login e no user do EAP. So se define para o substituir (16 a 63 letras,
 # digitos e . _ -). Sensivel: nunca e mostrado. (FORTICLIENT_SAML_UID: obsoleta.)
@@ -101,7 +101,7 @@ FORTICLIENT_SAML_CA_FILE=
 FORTICLIENT_XAUTH=yes
 # Segundos a esperar pela 1.a resposta do fctctld no modo real (1 a 120). No
 # `up`, o resultado da negociacao (p1up/p1down/racoon_error, sec. 16) chega
-# depois, no mesmo socket: o vpn fica a escuta ate CONNECT_TIMEOUT (ou -t).
+# depois, no mesmo socket: o fctvpn fica a escuta ate CONNECT_TIMEOUT (ou -t).
 FORTICLIENT_REPLY_TIMEOUT=5
 # PSK do perfil (0.12.0). O perfil example-vpn autentica a SA IKE com
 # PSK (AuthMethod=0); sem ela o gateway recusa na IKE_AUTH ("no pre-shared key

@@ -52,7 +52,7 @@ let SIZE_BY_MSGTYPE: [UInt32: Int] = [MSGTYPE_CONNECT: PACKET_SIZE, MSGTYPE_DISC
 // Campos da ipsec_conn_config que preenchemos. Offsets ABSOLUTOS, a contar do
 // inicio do pacote. Tudo o resto fica a zero, como faz o _ipsec_init_conn_config
 // (bzero(0x72ac)) antes de preencher. 'source' diz de onde vem o offset; o VALOR
-// de cada campo vem do bin/vpn (perfil real, sec. 12.1).
+// de cada campo vem do bin/fctvpn (perfil real, sec. 12.1).
 enum FieldType { case cstr(Int), u32 }
 struct FieldDef { let name: String; let offset: Int; let type: FieldType; let source: String }
 let FIELDS: [FieldDef] = [
@@ -363,7 +363,7 @@ func registerHolder(_ pid: pid_t, _ file: String) -> Bool {
 }
 
 // Mantem o socket (stdin) aberto ate o fctctld o fechar, terminar a ligacao
-// (msgtype 6, code 3) ou chegar um SIGTERM (`vpn down`). Nunca escreve nada.
+// (msgtype 6, code 3) ou chegar um SIGTERM (`fctvpn down`). Nunca escreve nada.
 func hold() -> Never {
     var st = stat()
     guard fstat(0, &st) == 0, (st.st_mode & S_IFMT) == S_IFSOCK else { fail("hold: o stdin nao e um socket") }
@@ -723,7 +723,7 @@ func samlHandle(_ c: Int32) -> SamlRedirect? {
     guard let firstLine = String(decoding: buf, as: UTF8.self).components(separatedBy: "\r\n").first, !firstLine.isEmpty else { return nil }
     let parts = firstLine.split(separator: " ")
     guard parts.count == 3, parts[0] == "GET", parts[1].hasPrefix("/") else {
-        samlRespond(c, "405 Method Not Allowed", "<html><body>vpn: pedido invalido</body></html>")
+        samlRespond(c, "405 Method Not Allowed", "<html><body>fctvpn: pedido invalido</body></html>")
         return nil
     }
     let items = URLComponents(string: "http://127.0.0.1" + parts[1])?.queryItems ?? []
@@ -731,8 +731,8 @@ func samlHandle(_ c: Int32) -> SamlRedirect? {
     // 0.14.7: tira o tokenid do endereco (historico do browser); best effort.
     let clean = "<script>history.replaceState(null,\"\",\"/\")</script>"
     // 0.15.0: tenta fechar o separador; o browser pode recusar (nao foi aberto por script).
-    let okPage = "<html><body>\(clean)<script>window.close()</script><p>vpn: login SSO recebido. Pode fechar esta janela.</p></body></html>"
-    let badPage = "<html><body>\(clean)<p>vpn: o redirect do login SSO nao foi aceite; veja a mensagem no terminal. Pode fechar esta janela.</p></body></html>"
+    let okPage = "<html><body>\(clean)<script>window.close()</script><p>fctvpn: login SSO recebido. Pode fechar esta janela.</p></body></html>"
+    let badPage = "<html><body>\(clean)<p>fctvpn: o redirect do login SSO nao foi aceite; veja a mensagem no terminal. Pode fechar esta janela.</p></body></html>"
     if let tok = q("tokenid") {
         guard printableAscii(tok, max: SAML_TOKEN_MAX) else {
             samlRespond(c, "200 OK", badPage)
@@ -754,7 +754,7 @@ func samlHandle(_ c: Int32) -> SamlRedirect? {
         samlRespond(c, "200 OK", badPage)
         return .bad("o redirect do gateway nao trouxe tokenid nem id (login SSO recusado?)")
     }
-    samlRespond(c, "404 Not Found", "<html><body>vpn: nada aqui</body></html>")
+    samlRespond(c, "404 Not Found", "<html><body>fctvpn: nada aqui</body></html>")
     return nil
 }
 
@@ -777,7 +777,7 @@ func samlOpen(_ opener: String, _ url: String, background: Bool) {
 // Ativa o browser por omissao SEM reabrir o URL: um 2.o separador recomecaria o login.
 // So se nao der e que o URL volta a abrir, agora a frente. Nunca falha: continua a espera.
 func samlBringToFront(_ opener: String, _ url: String) {
-    FileHandle.standardError.write("vpn: SSO: e preciso fazer login. Conclua-o na janela do browser, que vem agora para a frente; o vpn continua a espera\n".data(using: .utf8)!)
+    FileHandle.standardError.write("fctvpn: SSO: e preciso fazer login. Conclua-o na janela do browser, que vem agora para a frente; o fctvpn continua a espera\n".data(using: .utf8)!)
     if let u = URL(string: url), let app = LSCopyDefaultApplicationURLForURL(u as CFURL, .viewer, nil)?.takeRetainedValue() as URL?,
        samlRunOpener(opener, ["-a", app.path]) == nil { return }
     _ = samlRunOpener(opener, [url])
@@ -811,7 +811,7 @@ func samlListen(port: UInt16) -> (fd: Int32, port: UInt16) {
     if port != 0 && samlPortBusy(port) { samlFail("a porta 127.0.0.1:\(port) ja esta em uso (o FortiClient com o SSO aberto?)", 7) }
     let fd = socket(AF_INET, SOCK_STREAM, 0)
     if fd < 0 { samlFail("socket: \(String(cString: strerror(errno)))", 7) }
-    // SO_REUSEADDR: so para um TIME_WAIT de um `vpn up` anterior nao bloquear uma
+    // SO_REUSEADDR: so para um TIME_WAIT de um `fctvpn up` anterior nao bloquear uma
     // porta fixa (um listener vivo ja foi recusado pela sonda acima).
     var one: Int32 = 1
     if port != 0 { setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size)) }
