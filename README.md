@@ -9,6 +9,9 @@ códigos de saída claros, saída opcional em JSON.
 > de controlo local dele. Não substitui o FortiClient nem fala diretamente com o
 > gateway; orquestra a ligação e verifica-a.
 
+> O pacote (repo e fórmula Homebrew) chama-se `forticlient-vpn-cli`; o comando
+> instalado continua a ser `vpn`.
+
 ## Requisitos
 
 - macOS com `zsh` (o interpretador por omissão).
@@ -21,9 +24,9 @@ códigos de saída claros, saída opcional em JSON.
 ### Homebrew (recomendado)
 
 ```sh
-brew tap solutio-me/vpn
-brew trust solutio-me/vpn   # Homebrew pede confiança explícita em taps de terceiros
-brew install vpn
+brew tap solutio-me/forticlient-vpn-cli
+brew trust solutio-me/forticlient-vpn-cli   # Homebrew pede confiança explícita em taps de terceiros
+brew install forticlient-vpn-cli
 ```
 
 (`brew trust` é pedido uma vez por tap, a partir do Homebrew 7.)
@@ -31,8 +34,8 @@ brew install vpn
 ### Manual
 
 ```sh
-git clone https://github.com/solutio-me/vpn.git
-ln -s "$PWD/vpn/bin/vpn" /usr/local/bin/vpn   # ou outro diretório no seu PATH
+git clone https://github.com/solutio-me/forticlient-vpn-cli.git
+ln -s "$PWD/forticlient-vpn-cli/bin/vpn" /usr/local/bin/vpn   # ou outro diretório no seu PATH
 ```
 
 O `bin/vpn` localiza o auxiliar em `libexec/fct-msg.swift` relativo a si próprio;
