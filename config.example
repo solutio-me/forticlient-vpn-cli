@@ -64,6 +64,9 @@ FORTICLIENT_USER=
 FORTICLIENT_P12PATH=
 # Range of addresses that this profile's gateway assigns to the tunnel: the state is
 # Connected only with a utun inside it (a tunnel from another profile does not count).
+# Set it to your gateway's range. If it does not match, `up` still recognizes the
+# tunnel once fctctld reports it established (a new utun after the CONNECT), warns with
+# the range to set, and `status` follows that tunnel while the connection lasts.
 FORTICLIENT_TUNNEL_NET=10.0.0.0/16
 # sso_enabled, ike_saml_port and external_browser of the CONNECT, and `fctvpn profile show`
 FORTICLIENT_SAML=yes

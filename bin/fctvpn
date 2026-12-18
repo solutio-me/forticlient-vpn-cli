@@ -15,7 +15,7 @@ umask 077
 zmodload zsh/system      # zsystem flock: only one `up` at a time
 zmodload zsh/datetime    # EPOCHREALTIME, for the request_id
 
-readonly VPN_CLI_VERSION="0.21.0"
+readonly VPN_CLI_VERSION="0.21.1"
 
 # --- Exit codes (documented in the README) ---------------------------------
 readonly EX_OK=0            # success / connected (status)
@@ -169,6 +169,10 @@ readonly CFG_KEYCHAIN_REF_KEYS=(FORTICLIENT_PSK_FROM_KEYCHAIN FORTICLIENT_PSK_SE
 #   be_<name>_start_grace      seconds that `up` waits for a state other than
 #                              Disconnected before giving up (default START_GRACE);
 #                              0 = no grace, only the timeout counts
+#   be_<name>_min_wait         minimum seconds `up` still waits for Connected after
+#                              start (e.g. the backend already has proof that the
+#                              tunnel was established and the interface is coming)
+#   be_<name>_timeout_hint     extra text for the `up` timeout message (empty = none)
 # The core handles: config, waiting with timeout, FortiClient detection,
 # route and DNS checking, exit codes and logging.
 # =============================================================================
@@ -438,10 +442,10 @@ fct_our_tunnel() {
 }
 
 be_forticlient_state() {
-  fct_our_tunnel >/dev/null && print Connected || print Disconnected
+  fct_tunnel >/dev/null && print Connected || print Disconnected
 }
 be_forticlient_owns_forticlient() { return 0 }
-be_forticlient_tunnel_detail()    { local t; t=$(fct_our_tunnel) && print -r -- "interface $t" }
+be_forticlient_tunnel_detail()    { local t; t=$(fct_tunnel) && print -r -- "interface $t" }
 
 be_forticlient_dry_run()      { [[ "${CFG[FORTICLIENT_MODE]}" == dry-run ]] }
 be_forticlient_label()        { print -r -- "forticlient (profile \"${CFG[FORTICLIENT_VPNNAME]}\", ${CFG[FORTICLIENT_MODE]})" }
@@ -470,6 +474,13 @@ fct_up_lock() {
 # tunnel only appears after authenticating in the browser. Grace 0 = no grace: only the
 # timeout counts (code 5, "the attempt may continue").
 be_forticlient_start_grace()  { print -r -- 0 }
+# #1 (0.21.1): after the p2up the interface may take a few seconds (mode-config), and
+# the p2up may arrive close to the end of CONNECT_TIMEOUT: `up` still waits this long.
+be_forticlient_min_wait()     { (( FCT_TUNNEL_UP )) && print -r -- $FCT_TUNNEL_GRACE || print -r -- 0 }
+be_forticlient_timeout_hint() {
+  (( FCT_TUNNEL_UP )) || return 0
+  print -r -- "fctctld reported the tunnel established (code 2), but no new tunnel interface appeared (FORTICLIENT_TUNNEL_NET=${CFG[FORTICLIENT_TUNNEL_NET]}; check with 'fctvpn status')"
+}
 # Ordered list of this profile's gateways, one per line (0.18.0, #14): `up`
 # walks it and tries to connect to each in order (failover). With a single gateway, it
 # is one line and the behavior is the same as before.
@@ -491,7 +502,18 @@ fct_tunnel_routes() {   # interface address -> destinations, one per line
     '$4==i && $1!=a && $1!=a"/32" && $1 !~ /^(224|239|255)\./ { print $1 }'
 }
 be_forticlient_post_up() {
-  local t; t=$(fct_our_tunnel)
+  local t; t=$(fct_tunnel)
+  if [[ -n "$t" ]] && ! fct_our_tunnel >/dev/null; then
+    # #1: our tunnel (proved by the p2up + a new interface), outside the profile's range.
+    fct_cache_ready
+    command rm -f -- "$FCT_TUNNEL_FILE"
+    ( umask 077; print -r -- "$t" > "$FCT_TUNNEL_FILE" )
+    local a=${t#* } fix; local -a o; o=(${(s:.:)a})
+    fix="FORTICLIENT_TUNNEL_NET=${o[1]}.${o[2]}.0.0/16"
+    if [[ -n "$PROFILE_NAME" ]]; then fix="fctvpn profile edit $PROFILE_NAME $fix"; else fix="set $fix in $CONFIG_FILE"; fi
+    log INFO "real: tunnel recorded at $FCT_TUNNEL_FILE (outside FORTICLIENT_TUNNEL_NET)"
+    warn "the tunnel came up at $a (interface ${t%% *}), outside FORTICLIENT_TUNNEL_NET (${CFG[FORTICLIENT_TUNNEL_NET]}); 'status' follows it while this connection lasts. Fix the profile: $fix"
+  fi
   if [[ -n "$t" ]]; then
     local -a r; r=("${(@f)$(fct_tunnel_routes ${=t})}"); r=(${r:#})
     if (( ${#r} )); then info "tunnel: $t; ${#r} routes through it: ${(j:, :)r[1,8]}$( (( ${#r} > 8 )) && print -n ', ...')"
@@ -526,13 +548,56 @@ fct_holder_stop() {
   fi
   # If meanwhile an `up` wrote another process, that record stays.
   [[ -f "$FCT_HOLD_FILE" && "$(<"$FCT_HOLD_FILE")" != "$was" ]] || command rm -f -- "$FCT_HOLD_FILE"
+  command rm -f -- "$FCT_TUNNEL_FILE"   # #1: the recorded tunnel ends with the connection
   return 0
 }
 
+# --- Our tunnel without FORTICLIENT_TUNNEL_NET (#1, 0.21.1) ----------------------
+# When the profile's range does not contain the address the gateway assigns (e.g. a
+# profile left at the generic default), fctctld still reports "tunnel established"
+# (p2up) and the tunnel is up, but the range-based reading never saw it: `up` timed
+# out with "last state: Disconnected" and `status` said Disconnected. Now, in `up`,
+# the utun that did NOT exist right before the CONNECT and appears after the p2up is
+# ours (another VPN's utun, already there, never is); post_up records it ("iface addr",
+# mode 600) and, while OUR process holding the control connection lives and the
+# interface keeps that address, `status` follows the record. down/cancel delete it.
+readonly FCT_TUNNEL_FILE="$CACHE_DIR/fct-tunnel"
+readonly FCT_TUNNEL_GRACE=10
+typeset -ga FCT_UTUN_BEFORE=()   # "iface addr" of every utun with IPv4, right before the CONNECT
+typeset -gi FCT_TUNNEL_UP=0      # fctctld reported p2up during this `up`
+fct_utuns() {
+  ifconfig 2>/dev/null | awk '
+    /^[a-z]/ { iface=$1; sub(":", "", iface) }
+    $1=="inet" && iface ~ /^utun[0-9]+$/ && $2 ~ /^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$/ { print iface, $2 }'
+}
+fct_new_tunnel() {
+  (( FCT_TUNNEL_UP )) || return 1
+  local l
+  for l in "${(@f)$(fct_utuns)}"; do
+    [[ -n "$l" ]] || continue
+    (( ${FCT_UTUN_BEFORE[(Ie)$l]} )) && continue
+    print -r -- "$l"; return 0
+  done
+  return 1
+}
+fct_recorded_tunnel() {
+  [[ -f "$FCT_TUNNEL_FILE" ]] && fct_owned_private "$FCT_TUNNEL_FILE" || return 1
+  local l; IFS= read -r l < "$FCT_TUNNEL_FILE"
+  [[ "$l" == utun<->\ <0-255>.<0-255>.<0-255>.<0-255> ]] || return 1
+  fct_holder_pid || return 1
+  local -a now; now=("${(@f)$(fct_utuns)}")
+  (( ${now[(Ie)$l]} )) || return 1
+  print -r -- "$l"
+}
+fct_tunnel() { fct_our_tunnel || fct_recorded_tunnel || fct_new_tunnel }
+
 be_forticlient_status_text() {
   print -r -- "source:      local reading (the FortiClient protocol has no state message)"
-  local t; t=$(fct_our_tunnel) && print -r -- "tunnel:      $t (inside ${CFG[FORTICLIENT_TUNNEL_NET]})" \
-    || print -r -- "tunnel:      no utun in ${CFG[FORTICLIENT_TUNNEL_NET]}"
+  local t
+  if t=$(fct_our_tunnel); then print -r -- "tunnel:      $t (inside ${CFG[FORTICLIENT_TUNNEL_NET]})"
+  elif t=$(fct_recorded_tunnel); then
+    print -r -- "tunnel:      $t (outside FORTICLIENT_TUNNEL_NET ${CFG[FORTICLIENT_TUNNEL_NET]}; recorded by 'up' after fctctld reported it established; fix the profile's range)"
+  else print -r -- "tunnel:      no utun in ${CFG[FORTICLIENT_TUNNEL_NET]}"; t=; fi
   if fct_holder_pid; then print -r -- "control:     held by process $REPLY (ends with 'fctvpn down')"
   elif [[ -n "$t" ]]; then print -r -- "control:     no fctvpn process (connected via the GUI?)"; fi
 }
@@ -1123,6 +1188,8 @@ fct_send_real() {
   if [[ $kind == connect ]]; then
     listen=${CFG[CONNECT_TIMEOUT]}; hold=(--hold "$FCT_HOLD_FILE")
     fct_holder_stop   # leftover of a previous connection: there is no tunnel here anymore
+    # #1: the utuns that already exist are not ours (another VPN, another profile).
+    FCT_UTUN_BEFORE=("${(@f)$(fct_utuns)}"); FCT_UTUN_BEFORE=(${FCT_UTUN_BEFORE:#}); FCT_TUNNEL_UP=0
   fi
   local -a sargs=(send --socket "$FCT_SOCKET" --timeout "${CFG[FORTICLIENT_REPLY_TIMEOUT]}" --listen "$listen" $hold)
   out=$(print -rn -- "$msg" | xxd -r -p | fct_exec "${sargs[@]}"); rc=$?
@@ -1225,6 +1292,7 @@ fct_reply_map() {
         info "fctctld: Phase 1 established (p1up, code 8); control connection held until $(fct_json_str reply_status "$j"); confirming the tunnel"
         return 0 ;;
       p2up)
+        FCT_TUNNEL_UP=1   # #1: proof of the tunnel, even outside FORTICLIENT_TUNNEL_NET
         info "fctctld: tunnel established (code 2)"
         return 0 ;;
       p1down)
@@ -2284,6 +2352,9 @@ cmd_up() {
     # SSO browser login (0.14.0) does not count: it has its own FORTICLIENT_SAML_TIMEOUT.
     left=$(( CFG[CONNECT_TIMEOUT] - (SECONDS - t0 - FCT_PREP_SECS) ))
     (( left < 1 )) && left=1
+    if be_has min_wait; then
+      local mw; mw=$(be min_wait); (( left < mw )) && left=$mw
+    fi
     LAST_STATE=""
     wait_for_connect "$left"; rc=$?
     (( rc == 0 )) && break
@@ -2296,7 +2367,8 @@ cmd_up() {
     # Last (or only) gateway: definitive error, with the same semantics as always.
     local suf=""; (( gcount > 1 )) && suf=" (last of $gcount gateways)"
     case $rc in
-      1) die $EX_TIMEOUT "did not connect within ${CFG[CONNECT_TIMEOUT]}s$suf (last state: ${LAST_STATE:-?}); the attempt may continue, use 'fctvpn down' to cancel" ;;
+      1) local hint; hint=$(be timeout_hint)
+         die $EX_TIMEOUT "did not connect within ${CFG[CONNECT_TIMEOUT]}s$suf (last state: ${LAST_STATE:-?})${hint:+; $hint}; the attempt may continue, use 'fctvpn down' to cancel" ;;
       2) be cancel; die $EX_ERROR "the connect attempt failed (returned to Disconnected; see $LOG_FILE)$suf" ;;
       3) be cancel; die $EX_ERROR "the backend did not start connecting within ${START_GRACE}s (credentials in the Keychain? see Console)$suf" ;;
     esac

@@ -284,7 +284,8 @@ realx() { env VPN_CLI_FCT_SOCKET=${RSOCK:-$T/sem-socket} "$@" }
 # (chave=valor): reply=<hex>[,<hex>...] (vazio = nenhuma; varias = mensagens
 # assincronas no MESMO fd, separadas por gap=<s>, omissao 0.3), action=close|hold,
 # (fd = o tunel cai quando o cliente fecha o socket, sec. 36),
-# tunnel=up|down|none (escreve/apaga o ifconfig_extra do FAKE_DIR).
+# tunnel=up|down|none (escreve/apaga o ifconfig_extra do FAKE_DIR); com tunnel=up,
+# addr=<ip> (IP atribuido) e utun_delay=<s> (a interface aparece mais tarde).
 MOCK=$T/mock.sock
 python3 -I -c '
 import os, socket, struct, sys, threading, time
@@ -324,7 +325,15 @@ while os.path.exists(p):
     open(d + "/mock-rx.bin", "wb").write(h + body)
     t = scn.get("tunnel", "none")
     if t == "up":
-        open(fake + "/ifconfig_extra", "w").write(UTUN); open(fake + "/route_iface", "w").write("utun9")
+        # addr=: IP que o gateway atribui (omissao 10.0.3.4); utun_delay=: a interface so
+        # aparece N s depois (mode-config apos o p2up, #1).
+        a = scn.get("addr", "10.0.3.4")
+        u = UTUN.replace("10.0.3.4", a)
+        def up(u=u):
+            open(fake + "/ifconfig_extra", "w").write(u); open(fake + "/route_iface", "w").write("utun9")
+        dl = float(scn.get("utun_delay", "0"))
+        if dl > 0: threading.Timer(dl, up).start()
+        else: up()
     if t == "down":
         for f in ("/ifconfig_extra", "/route_iface"):
             if os.path.exists(fake + f): os.remove(fake + f)
@@ -1149,6 +1158,55 @@ par=(); for k in 1 2; do ( RSOCK=$MOCK realx $VPN up -t 20 > $T/par$k 2>&1; prin
 HP=$(hpid); [[ "$(holds | grep -vxF -- "${HOLDS0:-nenhum}")" == "$HP" ]] && ok "dois up em paralelo: um so processo, o registado" || ko "processos hold" "$(holds) / $HP"
 # O SIGTERM termina-o mesmo que o `up` tenha corrido com o TERM ignorado.
 scn action=close tunnel=down; RSOCK=$MOCK expect "down depois do paralelo" 0 realx $VPN down -q
+
+# #1 (0.21.1): o gateway atribui um IP FORA de FORTICLIENT_TUNNEL_NET (perfil com a
+# omissao 10.0.0.0/16). Antes: "tunnel established (code 2)" mostrado e o tunel de pe,
+# mas o up esperava o prazo todo e saia com 5 ("last state: Disconnected"), e o status
+# dizia Disconnected. Agora a interface NOVA (inexistente antes do CONNECT) que aparece
+# depois do p2up e reconhecida, registada enquanto a ligacao de controlo vive, e o status
+# concorda; o aviso diz como corrigir o perfil.
+print "== #1: tunel estabelecido fora de FORTICLIENT_TUNNEL_NET"
+TF=$VPN_CLI_CACHE/fct-tunnel
+cfg "$FC"$'\nFORTICLIENT_MODE=real\nFORTICLIENT_REPLY_TIMEOUT=1'
+reset_fake; : > $VPN_CLI_LOG; scn reply=$(ev 1),$(ev 8),$(ev 2) action=fd tunnel=up addr=172.16.5.9
+s0=$SECONDS; RSOCK=$MOCK expect "#1: p2up + tunel fora da faixa -> 0" 0 realx $VPN up -t 60
+(( SECONDS - s0 <= 20 )) && ok "#1: o up volta logo, sem esperar o prazo ($(( SECONDS - s0 ))s de 60)" || ko "#1: o up demorou $(( SECONDS - s0 ))s"
+contains "#1: p2up mostrado" "tunnel established (code 2)"
+contains "#1: ligado" "connected"
+not_contains "#1: sem timeout" "did not connect"
+contains "#1: aviso: fora da faixa do perfil" "outside FORTICLIENT_TUNNEL_NET (10.0.0.0/16)"
+contains "#1: aviso: sugere a faixa" "FORTICLIENT_TUNNEL_NET=172.16.0.0/16"
+contains "#1: mostra a interface" "tunnel: utun9 172.16.5.9"
+[[ -f $TF && "$(stat -f %Lp $TF)" == 600 && "$(<$TF)" == "utun9 172.16.5.9" ]] && ok "#1: tunel registado (modo 600)" || ko "#1: registo do tunel" "$(ls -l $TF 2>&1; cat $TF 2>&1)"
+RSOCK=$MOCK expect "#1: status concorda com o up -> 0" 0 realx $VPN status
+contains "#1: status: Connected" "state:       Connected"
+contains "#1: status mostra o tunel e a origem" "tunnel:      utun9 172.16.5.9 (outside FORTICLIENT_TUNNEL_NET 10.0.0.0/16"
+RSOCK=$MOCK expect "#1: status --json -> 0" 0 realx $VPN status --json
+contains "#1: json Connected" '"state":"Connected"'
+n0=$(mock_n); RSOCK=$MOCK expect "#1: up repetido: ja ligado -> 0" 0 realx $VPN up -q
+[[ "$(mock_n)" == $n0 ]] && ok "#1: up repetido nao envia" || ko "#1: up repetido enviou"
+scn action=close tunnel=down; RSOCK=$MOCK expect "#1: down -> 0" 0 realx $VPN down -q -t 5
+[[ ! -e $TF ]] && ok "#1: down apaga o registo" || ko "#1: o registo ficou"
+RSOCK=$MOCK expect "#1: depois do down o status diz Disconnected" 4 realx $VPN status -q
+# Registo sem processo que segure a ligacao (orfao) nunca conta como ligado.
+reset_fake; fake ifconfig_extra $'utun9: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1400\n\tinet 172.16.5.9 --> 172.16.5.9 netmask 0xffffffff'
+print -r -- "utun9 172.16.5.9" > $TF; chmod 600 $TF
+RSOCK=$MOCK expect "#1: registo orfao (sem processo) -> Disconnected" 4 realx $VPN status -q
+command rm -f $TF
+# A interface so aparece 3 s depois do p2up (mode-config), com um prazo curto: o up
+# espera uma margem depois do p2up em vez de dar timeout com o tunel a subir.
+reset_fake; scn reply=$(ev 1),$(ev 8),$(ev 2) action=fd tunnel=up addr=10.0.7.7 utun_delay=3
+RSOCK=$MOCK expect "#1: p2up e interface 3 s depois, prazo 1 s -> 0" 0 realx $VPN up -t 1
+contains "#1: interface tardia reconhecida" "tunnel: utun9 10.0.7.7"
+scn action=close tunnel=down; RSOCK=$MOCK expect "#1: down (interface tardia)" 0 realx $VPN down -q -t 5
+# p2up sem interface nova: uma utun ALHEIA ja existente (outra VPN) nunca e tomada pela
+# nossa; sai com 5 e a mensagem diz que o fctctld reportou o tunel mas a interface nao veio.
+reset_fake; fake ifconfig_extra "$UTUN99"; scn reply=$(ev 1),$(ev 8),$(ev 2) action=close tunnel=none
+RSOCK=$MOCK expect "#1: p2up sem interface nova (utun alheia presente) -> 5" 5 realx $VPN up -t 1
+contains "#1: timeout explica o p2up sem interface" "fctctld reported the tunnel established (code 2), but no new tunnel interface appeared"
+not_contains "#1: a utun alheia nao e a nossa" "tunnel: utun7"
+[[ ! -e $TF ]] && ok "#1: sem registo de tunel alheio" || ko "#1: registou a utun alheia"
+reset_fake
 scn reply=$(ev 1),$(ev 2) action=fd tunnel=none
 ( trap '' TERM; $H send --socket $MOCK --timeout 1 --listen 5 --hold $T/hf < $T/pkt-d.bin > $T/j )
 HP=$(<$T/hf); HP=${HP%% *}; [[ "$(<$T/j)" == *"\"holder_pid\":$HP"* && "$(<$T/hf)" == "$HP $(LC_ALL=C TZ=UTC0 command ps -o lstart= -p $HP | sed 's/ *$//')" && "$(stat -f %Lp $T/hf)" == 600 ]] && ok "o auxiliar regista o processo (pid, inicio UTC, 600)" || ko "registo" "$(<$T/hf) $(<$T/j)"
