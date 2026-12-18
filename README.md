@@ -1,174 +1,195 @@
 # FortiClient CLI by Solutio
 
-`fctvpn` — CLI para **macOS** que liga, desliga e consulta uma VPN **FortiClient** por
-comando — com vários perfis, isolamento de segredos no Keychain e um assistente
-interativo para criar perfis. Pensado para automação: um comando para cada ação,
-códigos de saída claros, saída opcional em JSON.
+`fctvpn` — a **macOS** CLI that connects, disconnects and queries a **FortiClient**
+VPN by command — with multiple profiles, secret isolation in the Keychain and an
+interactive wizard to create profiles. Built for automation: one command per action,
+clear exit codes, optional JSON output.
 
-> O `fctvpn` controla um perfil que já existe no FortiClient, falando com o serviço
-> de controlo local dele. Não substitui o FortiClient nem fala diretamente com o
-> gateway; orquestra a ligação e verifica-a.
+> `fctvpn` drives a profile that already exists in FortiClient by talking to its
+> local control service. It does not replace FortiClient nor talk to the gateway
+> directly; it orchestrates the connection and verifies it.
 
-> O pacote (repo e fórmula Homebrew) chama-se `forticlient-vpn-cli`; o comando
-> instalado chama-se `fctvpn`.
+> The package (repo and Homebrew formula) is called `forticlient-vpn-cli`; the
+> installed command is called `fctvpn`.
 
-> **Mudança incompatível na 0.20.0:** o comando passou a chamar-se `fctvpn`
-> (antes `vpn`). Quem instalou a `0.19.0` deve correr `brew upgrade
-> forticlient-vpn-cli` e passar a invocar `fctvpn`; o antigo `vpn` deixa de ser
-> instalado. Se tinha scripts ou aliases a chamar `vpn`, atualize-os (ou crie um
-> alias seu: `alias vpn=fctvpn`).
+> **Breaking change in 0.20.0:** the command was renamed to `fctvpn` (previously
+> `vpn`). Anyone who installed `0.19.0` should run `brew upgrade
+> forticlient-vpn-cli` and invoke `fctvpn`; the old `vpn` is no longer installed.
+> If you had scripts or aliases calling `vpn`, update them (or create your own
+> alias: `alias vpn=fctvpn`).
 
-## Requisitos
+## Requirements
 
-- macOS com `zsh` (o interpretador por omissão).
-- **Command Line Tools do Xcode** (`swiftc`): o `fctvpn` compila um pequeno auxiliar
-  Swift no primeiro uso. Instale com `xcode-select --install` se faltar.
-- O FortiClient instalado, com o perfil de VPN a controlar.
+- macOS with `zsh` (the default interpreter).
+- **Xcode Command Line Tools** (`swiftc`): `fctvpn` compiles a small Swift helper
+  on first use. Install with `xcode-select --install` if missing.
+- FortiClient installed, with the VPN profile to control.
 
-## Instalação
+## Installation
 
-### Homebrew (recomendado)
+### Homebrew (recommended)
 
 ```sh
 brew tap solutio-me/forticlient-vpn-cli
-brew trust solutio-me/forticlient-vpn-cli   # Homebrew pede confiança explícita em taps de terceiros
+brew trust solutio-me/forticlient-vpn-cli   # Homebrew asks for explicit trust on third-party taps
 brew install forticlient-vpn-cli
 ```
 
-(`brew trust` é pedido uma vez por tap, a partir do Homebrew 7.)
+(`brew trust` is requested once per tap, as of Homebrew 7.)
 
 ### Manual
 
 ```sh
 git clone https://github.com/solutio-me/forticlient-vpn-cli.git
-ln -s "$PWD/forticlient-vpn-cli/bin/fctvpn" /usr/local/bin/fctvpn   # ou outro diretório no seu PATH
+ln -s "$PWD/forticlient-vpn-cli/bin/fctvpn" /usr/local/bin/fctvpn   # or another directory in your PATH
 ```
 
-O `bin/fctvpn` localiza o auxiliar em `libexec/fct-msg.swift` relativo a si próprio;
-mantenha a estrutura `bin/` + `libexec/`.
+`bin/fctvpn` locates the helper at `libexec/fct-msg.swift` relative to itself;
+keep the `bin/` + `libexec/` structure.
 
-## Começar
+## Getting started
 
 ```sh
-fctvpn profile create -i trabalho   # assistente: pergunta cada opção do perfil
-fctvpn up                           # liga o perfil ativo e espera por "Connected"
-fctvpn status                       # estado atual (+ deteção do túnel)
-fctvpn down                         # desliga
+fctvpn profile create -i work     # wizard: asks each profile option
+fctvpn up                         # connects the active profile and waits for "Connected"
+fctvpn status                     # current state (+ tunnel detection)
+fctvpn down                       # disconnects
 ```
 
-Por omissão um perfil é criado em **modo simulado** (`FORTICLIENT_MODE=dry-run`):
-os comandos mostram o que fariam e saem com o código 11, sem enviar nada. Ponha
-`FORTICLIENT_MODE=real` quando quiser que o `up`/`down` atuem de verdade.
+A profile is created in **real mode** by default (`FORTICLIENT_MODE=real`): `up`
+and `down` act for real. To test without touching the daemon, set
+`FORTICLIENT_MODE=dry-run` (the commands show what they would do and exit with
+code 11, sending nothing): `fctvpn profile edit <name> FORTICLIENT_MODE=dry-run`.
 
-## Comandos
+## Commands
 
 ```
-fctvpn up     [-p NOME] [-t|--timeout SEG] [-q]   liga e espera por "Connected"; verifica rota e DNS
-fctvpn down   [-p NOME] [-t|--timeout SEG] [-q]   desliga e espera por "Disconnected"
-fctvpn status [-p NOME] [--json] [-q]             estado do backend + deteção do túnel
-fctvpn config [-p NOME]                           valida e mostra a configuração efetiva
+fctvpn up     [-p NAME] [-t|--timeout SEC] [-q]   connects and waits for "Connected"; checks route and DNS
+fctvpn down   [-p NAME] [-t|--timeout SEC] [-q]   disconnects and waits for "Disconnected"
+fctvpn status [-p NAME] [--json] [-q]             backend state + tunnel detection
+fctvpn config [-p NAME]                           validates and shows the effective configuration
 fctvpn version
 fctvpn help | -h | --help
 ```
 
-`-p NOME` escolhe o perfil só para aquele comando; sem `-p` usa-se o perfil ativo.
+`-p NAME` selects the profile for that command only; without `-p` the active
+profile is used.
 
-## Perfis
+## Profiles
 
-Cada ligação é um **perfil** nomeado em `~/.config/vpn-cli/profiles/<nome>` (modo
-600). `up`, `down`, `status` e `config` operam sobre o **perfil ativo** ou sobre
-o indicado com `-p`.
+Each connection is a named **profile** in `~/.config/vpn-cli/profiles/<name>`
+(mode 600). `up`, `down`, `status` and `config` operate on the **active profile**
+or on the one given with `-p`.
 
 ```sh
-fctvpn profile list                     # lista os perfis (* marca o ativo)
-fctvpn profile create <nome> [-i] [--use] [CHAVE=valor ...]
-fctvpn profile edit <nome> [CHAVE=valor ...]   # sem chaves abre o $EDITOR
-fctvpn profile use <nome>               # define o perfil ativo
-fctvpn profile show [<nome>]            # configuração efetiva (o utilizador aparece redigido)
-fctvpn profile current                  # nome do perfil ativo
-fctvpn profile rm <nome> [-f]           # apaga um perfil
-fctvpn profile migrate                  # converte um ~/.config/vpn-cli/config legado no perfil "default"
+fctvpn profile list                     # lists the profiles (* marks the active one)
+fctvpn profile create <name> [-i] [--use] [KEY=value ...]
+fctvpn profile edit <name> [KEY=value ...]   # without keys opens $EDITOR
+fctvpn profile use <name>               # sets the active profile
+fctvpn profile show [<name>]            # effective configuration (the username is redacted)
+fctvpn profile current                  # name of the active profile
+fctvpn profile rm <name> [-f]           # deletes a profile
+fctvpn profile migrate                  # converts a legacy ~/.config/vpn-cli/config into the "default" profile
 ```
 
-- O primeiro perfil criado fica logo ativo; `create --use` força outro a ativo.
-- Um perfil tem **todas** as chaves de [`config.example`](config.example), com os
-  valores por omissão; edite-o para pôr os seus.
+- The first profile created becomes active right away; `create --use` forces
+  another one to be active.
+- A profile has **all** the keys from [`config.example`](config.example), with
+  their default values; edit it to set your own.
 
-### Assistente interativo (`-i`)
+### Interactive wizard (`-i`)
 
-`fctvpn profile create -i <nome>` pergunta **cada** opção do perfil, uma a uma, com
-o valor por omissão pré-preenchido (**Enter** aceita). Cada resposta é validada
-na hora; um valor inválido é reperguntado. No fim mostra um resumo e pede
-confirmação antes de gravar. Os **segredos nunca são pedidos** no assistente: só
-se guardam referências ao Keychain (serviço/conta) — se optar por criar a entrada
-na hora, é o próprio `security` que pede o segredo, sem eco nem registo.
+`fctvpn profile create -i <name>` asks the profile options, one at a time, with
+the default value pre-filled (**Enter** accepts). Each answer is validated on the
+spot; an invalid value is asked again. At the end it shows a summary and asks for
+confirmation before saving. **Secrets are never asked** in the wizard: only
+Keychain references (service/account) are stored — if you choose to create the
+entry on the spot, `security` itself prompts for the secret, with no echo and no
+logging.
+
+Authentication is driven by **SSO first**: the "Enable Single Sign On (SSO) for
+VPN Tunnel" question comes before everything else in authentication. With SSO on,
+the (EAP) username is the machine `fctUID` and the password is the SSO token —
+there is no username or XAuth question (XAuth/EAP is a protocol detail, enabled
+automatically). Without SSO, the wizard asks for the **Username**: with a username
+set it enables EAP user/password authentication; empty = PSK only. The wizard no
+longer asks for the mode: a new profile is always `FORTICLIENT_MODE=real` (to test
+without touching the daemon, set `fctvpn profile edit <name> FORTICLIENT_MODE=dry-run`).
 
 ```text
-$ fctvpn profile create -i trabalho
-Assistente de criacao do perfil 'trabalho' (Enter aceita o valor por omissao).
-...
-  Nome da ligacao (VPN name) (FORTICLIENT_VPNNAME) [vazio]: trabalho-vpn
-  Gateway principal (host ou host:porta) (FORTICLIENT_SERVER) [vazio]: vpn.example.com
+$ fctvpn profile create -i work
+Profile creation wizard for 'work' (Enter accepts the default value).
+Secrets (PSK/password) are never asked here: they stay in the Keychain.
+
+-- Basic --
+  Description (FORTICLIENT_DESCRIPTION) [empty]:
+  Connection Name (FORTICLIENT_VPNNAME) [empty]: work-vpn
+  Remote Gateway (host or host:port) (FORTICLIENT_SERVER) [empty]: vpn.example.com
   ...
-Gravar este perfil? [s/N]: s
+
+-- Authentication --
+  Enable Single Sign On (SSO) for VPN Tunnel (FORTICLIENT_SAML) [yes] (yes/no): yes
+  ...
+Save this profile? [y/N]: y
 ```
 
-## Configuração
+## Configuration
 
-As chaves estão todas documentadas em [`config.example`](config.example): servidor
-e gateways redundantes, autenticação (password ou SSO/SAML), XAuth, tempos, e os
-parâmetros do "Advanced Settings" do FortiClient (IKE version, modo, endereçamento,
-Phase 1/2 — propostas, grupos DH, key life, PFS, DPD, NAT-T).
+All the keys are documented in [`config.example`](config.example): server and
+redundant gateways, authentication (password or SSO/SAML), XAuth, timers, and the
+FortiClient "Advanced Settings" parameters (IKE version, mode, address assignment,
+Phase 1/2 — proposals, DH groups, key life, PFS, DPD, NAT-T).
 
-`fctvpn config` valida o perfil e mostra a configuração efetiva (o nome de utilizador
-aparece sempre redigido).
+`fctvpn config` validates the profile and shows the effective configuration (the
+username is always redacted).
 
-### Segredos no Keychain
+### Secrets in the Keychain
 
-A **PSK** e a **password** do utilizador **nunca** vão no ficheiro do perfil:
-ficam no Keychain do macOS e só são lidas no modo real, no momento do `up`. Por
-omissão a conta do item é o **nome do perfil** (isola perfis entre si). Para as
-gravar:
+The **PSK** and the user **password** **never** go in the profile file: they stay
+in the macOS Keychain and are only read in real mode, at the moment of `up`. By
+default the item account is the **profile name** (it isolates profiles from each
+other). To store them:
 
 ```sh
-security add-generic-password -s vpn-cli-forticlient-psk      -a <perfil> -w
-security add-generic-password -s vpn-cli-forticlient-password -a <perfil> -w
+security add-generic-password -s vpn-cli-forticlient-psk      -a <profile> -w
+security add-generic-password -s vpn-cli-forticlient-password -a <profile> -w
 ```
 
-(O `security` pede o valor sem o mostrar.) Uma chave com aspeto de segredo
-(`PSK`, `PASSWORD`, `TOKEN`, …) num perfil é recusada.
+(`security` asks for the value without showing it.) A key that looks like a secret
+(`PSK`, `PASSWORD`, `TOKEN`, …) in a profile is rejected.
 
 ### SSO / SAML
 
-Com `FORTICLIENT_AUTH=saml`, o `fctvpn` faz o fluxo de SSO pelo browser do sistema
-(escuta em `127.0.0.1`, abre o URL de login do gateway e recolhe o token). Exige
-`FORTICLIENT_XAUTH=yes`. Veja as chaves `FORTICLIENT_SAML_*` em `config.example`.
+With `FORTICLIENT_AUTH=saml`, `fctvpn` runs the SSO flow through the system browser
+(it listens on `127.0.0.1`, opens the gateway login URL and collects the token).
+It requires `FORTICLIENT_XAUTH=yes`. See the `FORTICLIENT_SAML_*` keys in
+`config.example`.
 
-## Códigos de saída
+## Exit codes
 
-| Código | Significado |
+| Code | Meaning |
 |---|---|
-| 0  | sucesso / ligado (status) |
-| 1  | erro do backend |
-| 2  | uso inválido |
-| 3  | configuração em falta ou inválida |
-| 4  | desligado (status) |
+| 0  | success / connected (status) |
+| 1  | backend error |
+| 2  | invalid usage |
+| 3  | missing or invalid configuration |
+| 4  | disconnected (status) |
 | 5  | timeout |
-| 6  | ligado, mas uma verificação (rota/DNS) falhou |
-| 7  | túnel do FortiClient ativo, ou outro `up` a decorrer |
-| 8  | backend indisponível |
-| 9  | sem permissão (envio real não autorizado) |
-| 10 | a ligar / a desligar (status) |
-| 11 | modo simulado: mostrado, nada enviado |
+| 6  | connected, but a check (route/DNS) failed |
+| 7  | FortiClient tunnel active, or another `up` in progress |
+| 8  | backend unavailable |
+| 9  | no permission (real send not authorized) |
+| 10 | connecting / disconnecting (status) |
+| 11 | dry-run mode: shown, nothing sent |
 
-## Desenvolvimento
+## Development
 
-A suíte de testes é offline e não liga nenhuma VPN real:
+The test suite is offline and does not connect any real VPN:
 
 ```sh
 zsh tests/run.zsh
 ```
 
-## Licença
+## License
 
-MIT — ver [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE).

@@ -24,7 +24,7 @@ pass=0 fail=0
 
 # reset_fake [estado-legado] [forti]
 # 1.o arg: estado do servico IPSec "Test VPN" no scutil falso (legado do backend
-#   scutil, removido em 0.17.0; hoje so o backend 'demo' le estado, de demo_state).
+#   scutil, removed in 0.17.0; hoje so o backend 'demo' le estado, de demo_state).
 # 2.o arg: estado do servico NE do FortiClient (detecao via `scutil --nc list`).
 reset_fake() {
   command rm -f $FAKE_DIR/*(N)
@@ -80,7 +80,7 @@ FC0=$'BACKEND=forticlient\nFORTICLIENT_VPNNAME=testvpn\nFORTICLIENT_SERVER=vpn.e
 reset_fake
 
 print "== argumentos"
-expect "help"                       0 $VPN help;           contains "help lista codigos" "Codigos de saida"
+expect "help"                       0 $VPN help;           contains "help lista codigos" "Exit codes"
 expect "comando desconhecido"       2 $VPN nada
 for c in help version config; do expect "$c com argumento a mais (B7)" 2 $VPN $c extra; done
 
@@ -88,7 +88,7 @@ print "== configuracao"
 command rm -f $VPN_CLI_CONFIG
 expect "config em falta"            3 $VPN status
 cfg "BACKEND=wireguard";            expect "backend invalido" 3 $VPN status
-cfg "BACKEND=scutil";               expect "BACKEND=scutil retirado -> erro de migracao" 3 $VPN status; contains "mensagem de migracao do scutil" "removido em 0.17.0"
+cfg "BACKEND=scutil";               expect "BACKEND=scutil retirado -> erro de migracao" 3 $VPN status; contains "mensagem de migracao do scutil" "removed in 0.17.0"
 cfg $'BACKEND=scutil\nSCUTIL_SERVICE=Legado'; expect "scutil legado (com SCUTIL_SERVICE) -> erro de migracao" 3 $VPN status; contains "migracao aponta forticlient" "BACKEND=forticlient"
 cfg "$FC0"$'\nFOO=1'; expect "chave desconhecida" 3 $VPN status
 cfg "$FC0"$'\nCONNECT_TIMEOUT=abc'; expect "timeout invalido" 3 $VPN status
@@ -185,29 +185,29 @@ cfg "$DN"$'\nCHECK_ROUTE=10.20.0.0/16'
 reset_fake; fake demo_onstart $'Connecting\nConnecting\nConnected'
 expect "demo: up liga mas rota sai pela LAN" 6 $X up
 [[ -e $FAKE_DIR/demo_pending ]] && ok "demo: up chamou start" || ko "demo: up sem start"
-contains "demo: rota pela LAN detetada" "NAO sai pelo tunel"
+contains "demo: rota pela LAN detetada" "does NOT leave through the tunnel"
 reset_fake; fake demo_onstart $'Connecting\nConnected'; fake route_iface utun4
 expect "demo: up liga com rota por utun" 0 $X up; contains "demo: label" "demo (x)"
 reset_fake; fake demo_onstart $'Connecting\nConnected'; fake route_iface ppp0
 expect "demo: B4 ppp0 nao conta" 6 $X up
-contains "demo: 6 diz que o tunel fica de pe" "LIGADO (o tunel fica de pe), mas a verificacao configurada"
+contains "demo: 6 diz que o tunel fica de pe" "CONNECTED (the tunnel stays up), but the configured check"
 [[ "$(cat $FAKE_DIR/demo_state)" == Connected ]] && ok "demo: 6 o tunel fica ligado" || ko "demo: 6 estado" "$(cat $FAKE_DIR/demo_state)"
 
 # -- CHECK_ROUTE = rede local (so aviso) e vazio (nao verifica)
 cfg "$DN"$'\nCHECK_ROUTE=192.168.100.0/24'
 reset_fake; fake demo_onstart $'Connecting\nConnected'
-expect "demo: CHECK_ROUTE rede local -> 0" 0 $X up; contains "demo: colisao com a rede local" "e a rede local (en1), nao a da VPN"
+expect "demo: CHECK_ROUTE rede local -> 0" 0 $X up; contains "demo: colisao com a rede local" "is the local network (en1), not the VPN's"
 cfg "$DN"; reset_fake; fake demo_onstart $'Connecting\nConnected'
-expect "demo: CHECK_ROUTE vazio -> 0" 0 $X up; contains "demo: rota nao configurada" "verificacao nao configurada"
+expect "demo: CHECK_ROUTE vazio -> 0" 0 $X up; contains "demo: rota nao configurada" "check not configured"
 not_called "demo: CHECK_ROUTE vazio nao consulta rotas" "route "
 
 # -- up: opcao de timeout invalida, timeout atingido, tentativa morre, nunca arranca
 cfg "$DN"$'\nCHECK_ROUTE=10.20.0.0/16'
 reset_fake; fake demo_onstart Connecting
 expect "demo: up -t invalido" 2 $X up --timeout abc
-expect "demo: up timeout" 5 $X up -t 2; contains "demo: mensagem timeout" "nao ligou em 2s"
+expect "demo: up timeout" 5 $X up -t 2; contains "demo: mensagem timeout" "did not connect within 2s"
 reset_fake; fake demo_onstart $'Connecting\nConnecting\nDisconnected'
-expect "demo: B2 tentativa morre -> 1" 1 $X up -t 30; contains "demo: mensagem falhou" "falhou"
+expect "demo: B2 tentativa morre -> 1" 1 $X up -t 30; contains "demo: mensagem failed" "failed"
 reset_fake; fake demo_onstart Disconnected
 expect "demo: B2 nunca arranca -> 1" 1 $X up -t 3
 
@@ -217,20 +217,20 @@ reset_fake; fake demo_state Connected; fake dns 10.0.0.53; expect "demo: dns res
 reset_fake; fake demo_state Connected;                     expect "demo: dns nao resolve" 6 $X up
 cfg "$DN"$'\nCHECK_ROUTE=\nDNS_TEST_NAME=intra.example\nDNS_TIMEOUT=1'
 reset_fake; fake demo_state Connected; fake dns 10.0.0.53; fake dns_sleep 3
-expect "demo: dns lento -> timeout" 6 $X up; contains "demo: mensagem dns timeout" "timeout a resolver"
+expect "demo: dns lento -> timeout" 6 $X up; contains "demo: mensagem dns timeout" "timeout resolving"
 
-# -- Deteccao do FortiClient por um backend que NAO e o dele: recusa 'up' e avisa (dois tuneis)
+# -- Deteccao do FortiClient por um backend que NAO e o dele: recusa 'up' e avisa (two active tunnels)
 cfg "$DN"
 reset_fake Disconnected Connected; expect "demo: up recusado c/ servico FortiClient" 7 $X up
 [[ ! -e $FAKE_DIR/demo_pending ]] && ok "demo: nao arrancou com FortiClient ativo" || ko "demo: arrancou com FortiClient ativo"
 reset_fake; print "501 /Library/Application Support/Fortinet/FortiClient/bin/iked" > $FAKE_DIR/procs
 expect "demo: up recusado c/ iked" 7 $X up
 reset_fake Connected Connected; fake demo_state Connected; fake ifconfig_extra $'utun9: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1400\n\tinet 10.0.3.4 --> 10.0.3.4 netmask 0xffffffff'
-expect "demo: status avisa dois tuneis" 0 $X status; contains "demo: aviso de dois tuneis" "dois tuneis"
+expect "demo: status avisa two active tunnels" 0 $X status; contains "demo: aviso de two active tunnels" "two active tunnels"
 reset_fake; fake ifconfig_extra $'utun9: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1400\n\tinet 10.0.3.4 --> 10.0.3.4 netmask 0xffffffff'
-expect "demo: status avisa utun 10.0" 4 $X status; contains "demo: FortiClient ativo" "tunel ATIVO"
+expect "demo: status avisa utun 10.0" 4 $X status; contains "demo: FortiClient ativo" "tunnel ACTIVE"
 
-# -- down: liga->stop->desligado; ja desligado nao faz nada; cancel desfaz pendentes
+# -- down: liga->stop->desligado; already disconnected nao faz nada; cancel desfaz pendentes
 cfg "$DN"
 reset_fake; fake demo_state Connected; expect "demo: down" 0 $X down
 [[ "$(cat $FAKE_DIR/demo_state)" == Disconnected ]] && ok "demo: down chamou stop" || ko "demo: down sem stop" "$(cat $FAKE_DIR/demo_state)"
@@ -238,7 +238,7 @@ reset_fake; fake demo_onstart $'Connecting\nConnected'; fake route_iface utun2
 $X up >/dev/null 2>&1; [[ -e $FAKE_DIR/demo_pending ]] && ok "demo: start deixou pendente" || ko "demo: start sem pendente"
 $X down >/dev/null 2>&1
 [[ ! -e $FAKE_DIR/demo_pending ]] && ok "demo: down chamou cancel" || ko "demo: down sem cancel"
-reset_fake; expect "demo: down ja desligado" 0 $X down
+reset_fake; expect "demo: down already disconnected" 0 $X down
 
 # -- preflight indisponivel -> 8; backend incompleto -> 3; help lista backends
 cfg "$DN"; fake demo_missing 1; expect "demo: preflight -> 8" 8 $X up
@@ -246,7 +246,7 @@ command rm -f $FAKE_DIR/demo_missing
 expect "demo: help lista backends" 0 $X help; contains "demo: lista backends" "Backends: forticlient, demo"
 cfg "$DN"; expect "demo: backend sem fcprofile -> 2" 2 $X fcprofile
 sed -i '' '/^be_demo_tunnel_iface/d' $X
-expect "demo: backend incompleto -> 3" 3 $X status; contains "demo: msg incompleto" "falta be_demo_tunnel_iface"
+expect "demo: backend incompleto -> 3" 3 $X status; contains "demo: msg incompleto" "be_demo_tunnel_iface is missing"
 
 # -- o forticlient continua a funcionar na copia
 cfg "$FC0"; reset_fake
@@ -358,8 +358,8 @@ cfg "$FC"; VPN_CLI_FCT_HOME=$T/nao-existe expect "forticlient: FortiClient ausen
 
 print "   (a compilar o auxiliar fct-msg se a cache estiver vazia; pode demorar)"
 expect "selecao de backend: status forticlient" 4 $VPN status
-contains "label forticlient"        'forticlient (perfil "example-vpn", dry-run)'
-contains "status por leitura local" "fonte:       leitura local"
+contains "label forticlient"        'forticlient (profile "example-vpn", dry-run)'
+contains "status por leitura local" "source:      local reading"
 not_contains "status nao monta mensagem" "[dry-run]"
 expect "status --json"              4 $VPN status --json
 print -r -- "$OUT" | python3 -I -c 'import json,sys; d=json.load(sys.stdin); assert d["backend"]=="forticlient" and d["dry_run"] is True and d["state_source"]=="local"' \
@@ -370,15 +370,15 @@ reset_fake
 
 expect "up simulado -> 11"          11 $VPN up
 contains "connect: msgtype 1"       "msgtype:    1 (connect)"
-contains "connect: kind 0"          "kind:       0 (canal ipsec_control)"
+contains "connect: kind 0"          "kind:       0 (ipsec_control channel)"
 contains "cabecalho: request_id"    '"request_id":7'
 contains "cabecalho: comprimento total" '"length":29376,' 
-contains "nada enviado"             "NADA enviado; o socket $VPN_CLI_FCT_SOCKET nao foi aberto"
+contains "nada enviado"             "NOTHING sent; the socket $VPN_CLI_FCT_SOCKET was not opened"
 # Valores do perfil real (sec. 12.1/12.2), opcao A do xauth por omissao. O parse
 # so lista strings nao vazias e inteiros diferentes de zero.
-FIELDS_A='"fields":{"adv_settings_enabled":1,"dh_group":20,"dh_groups_new":"20","dpd_enabled":1,"exg_mode":"aggressive","ike_saml_port":4433,"ike_version":2,"key_life":86400,"mode_cfg_enabled":1,"natt_enabled":1,"p2_dh_group":20,"p2_key_life":43200,"p2_key_life_kbytes":5120,"p2_pfs_enabled":1,"p2_proposals":"AES128|SHA1,AES256|SHA256","password":"x","proposals":"AES128|SHA1,AES256|SHA256","server":"vpn.example.com","sso_enabled":1,"tcp_port":443,"udp_port":4500,"user":"<REDIGIDO>","vip_enabled":1,"vpnname":"example-vpn","xauth_enabled":1}'
+FIELDS_A='"fields":{"adv_settings_enabled":1,"dh_group":20,"dh_groups_new":"20","dpd_enabled":1,"exg_mode":"aggressive","ike_saml_port":4433,"ike_version":2,"key_life":86400,"mode_cfg_enabled":1,"natt_enabled":1,"p2_dh_group":20,"p2_key_life":43200,"p2_key_life_kbytes":5120,"p2_pfs_enabled":1,"p2_proposals":"AES128|SHA1,AES256|SHA256","password":"x","proposals":"AES128|SHA1,AES256|SHA256","server":"vpn.example.com","sso_enabled":1,"tcp_port":443,"udp_port":4500,"user":"<REDACTED>","vip_enabled":1,"vpnname":"example-vpn","xauth_enabled":1}'
 contains "campos do connect: perfil sec. 12.1 + fase 2 (sec. 13.3), opcao A (sem ori_server/p12path, host sem porta)" "$FIELDS_A"
-contains "connect mostra a opcao A" "xauth:      opcao A (xauth_enabled=1"
+contains "connect mostra a opcao A" "xauth:      option A (xauth_enabled=1"
 contains "pacote de 29376 bytes"    '"packet_bytes":29376'
 contains "corpo zero-preenchido"    '"nonzero_outside_fields":0'
 contains "comprimento coerente"     '"length_ok":true'
@@ -392,13 +392,13 @@ contains "disconnect: msgtype 5"    "msgtype:    5 (disconnect)"
 contains "disconnect: so o server (sec. 12.3)" '"fields":{"server":"vpn.example.com"}'
 contains "disconnect: 148 bytes"    '"packet_bytes":148'
 contains "disconnect: comprimento 148" '"length":148,'
-contains "disconnect: corpo"        "corpo:      server (128 bytes); pacote 148 bytes"
+contains "disconnect: corpo"        "body:       server (128 bytes); packet 148 bytes"
 expect "up -q simulado"             11 $VPN up -q
 [[ -z "$OUT" ]] && ok "up -q sem saida" || ko "up -q com saida" "$OUT"
 
 cfg "$FC"$'\nFORTICLIENT_MODE=real'
-expect "modo real sem socket: up -> 8" 8 realx $VPN up; contains "mensagem" "o socket do FortiClient nao existe"
-expect "modo real desligado: down -> 0 sem enviar" 0 realx $VPN down; contains "ja desligado" "ja desligado"
+expect "modo real sem socket: up -> 8" 8 realx $VPN up; contains "mensagem" "the FortiClient socket does not exist"
+expect "modo real desligado: down -> 0 sem enviar" 0 realx $VPN down; contains "already disconnected" "already disconnected"
 expect "modo real: status so leitura" 4 realx $VPN status -q
 
 print "== fct-msg: cabecalho + struct ipsec_conn_config (re-fctctld.md sec. 11)"
@@ -452,7 +452,7 @@ OUT=$($H parse < $T/m.bin)
 print -r -- "$OUT" | python3 -I -c '
 import json, sys
 d = json.load(sys.stdin)
-assert d["fields"] == {"vpnname": "perfil-ç", "server": "a b\"c", "user": "x=y", "password": "pw", "preshared_key": "<REDIGIDO>",
+assert d["fields"] == {"vpnname": "perfil-ç", "server": "a b\"c", "user": "x=y", "password": "pw", "preshared_key": "<REDACTED>",
                        "auth_method": 1, "cert_storage": 2, "adv_settings_enabled": 3, "xauth_enabled": 4}, d["fields"]
 assert d["header"]["msgtype"] == 1 and d["header"]["kind"] == 0 and d["header"]["request_id"] == 4294967301
 assert d["length_ok"] and d["size_ok"] and d["packet_bytes"] == 29376 and d["nonzero_outside_fields"] == 0 and d["unterminated"] == []
@@ -483,7 +483,7 @@ C1=$T/cache-d1; mkdir -m 700 $C1
 print -r -- $'#!/bin/sh\ntouch '"$T"$'/plantado-correu\nexit 0' > $C1/fct-msg-$SUM; chmod 700 $C1/fct-msg-$SUM
 VPN_CLI_CACHE=$C1 expect "binario plantado sem manifesto: recompila, nao executa" 11 $VPN up
 [[ ! -e $T/plantado-correu ]] && ok "o binario plantado nao correu" || ko "o binario plantado correu"
-contains "aviso de cache que nao confere" "nao confere"
+contains "aviso de cache que does not match" "does not match"
 [[ "$(head -c 4 $C1/fct-msg-$SUM | xxd -p)" == (cffaedfe|cafebabe) ]] && ok "substituido por um Mach-O compilado" || ko "nao foi substituido"
 [[ "$(cat $C1/fct-msg-$SUM.sha256)" == "$(shasum -a 256 $C1/fct-msg-$SUM | cut -d' ' -f1)" ]] && ok "manifesto SHA-256 escrito" || ko "manifesto"
 # Script plantado com um manifesto forjado que confere com ele: recusado por nao ser Mach-O.
@@ -499,7 +499,7 @@ chmod 770 $C1/fct-msg-$SUM
 VPN_CLI_CACHE=$C1 expect "binario com escrita de grupo: recompila" 11 $VPN up -q
 [[ "$(stat -f %Lp $C1/fct-msg-$SUM)" == 700 ]] && ok "binario recompilado com modo 700" || ko "modo $(stat -f %Lp $C1/fct-msg-$SUM)"
 chmod 777 $C1
-VPN_CLI_CACHE=$C1 expect "cache 777 recusada -> 8" 8 $VPN up; contains "mensagem cache insegura" "cache insegura"
+VPN_CLI_CACHE=$C1 expect "cache 777 recusada -> 8" 8 $VPN up; contains "mensagem insecure cache" "insecure cache"
 chmod 700 $C1; ln -s $C1 $T/cache-link
 VPN_CLI_CACHE=$T/cache-link expect "cache por link recusada -> 8" 8 $VPN up
 C2=$T/cache-nova; VPN_CLI_CACHE=$C2 expect "cache nova criada" 11 $VPN up -q
@@ -508,7 +508,7 @@ C2=$T/cache-nova; VPN_CLI_CACHE=$C2 expect "cache nova criada" 11 $VPN up -q
 print "== D7: falha do swiftc -> 8"
 mkdir -p $T/badswift; print -r -- $'#!/bin/sh\nexit 1' > $T/badswift/swiftc; chmod 755 $T/badswift/swiftc
 PATH=$T/badswift:$PATH VPN_CLI_CACHE=$T/cache-d7 expect "swiftc falha -> 8" 8 $VPN up
-contains "mensagem da compilacao" "a compilacao de"
+contains "mensagem da compilacao" "compilation of"
 PATH=$T/badswift:$PATH VPN_CLI_CACHE=$T/cache-d7 expect "swiftc falha (down) -> 8" 8 $VPN down -q
 leftover=($T/cache-d7/*(DN)); (( ${#leftover} == 0 )) && ok "cache sem restos apos falha" || ko "ficou lixo na cache apos falha" "${(F)leftover}"
 
@@ -530,7 +530,7 @@ chmod +x $X2; : > $T/argv.log; : > $T/stdin.log
 expect "copia com fct_exec gravador: up" 11 $X2 up -q
 expect "copia com fct_exec gravador: down" 11 $X2 down -q
 grep -q '^ARGV: build' $T/argv.log && ok "o auxiliar foi chamado (build)" || ko "gravador nao registou" "$(cat $T/argv.log)"
-! grep -qE 'password|user=|<REDIGIDO>|vpnname=|server=' $T/argv.log && ok "argv sem campos nem segredos" || ko "campos em argv" "$(cat $T/argv.log)"
+! grep -qE 'password|user=|<REDACTED>|vpnname=|server=' $T/argv.log && ok "argv sem campos nem segredos" || ko "campos em argv" "$(cat $T/argv.log)"
 tr '\0' '\n' < $T/stdin.log | grep -qx "password=x" && ok "password (marcador) segue por stdin (NUL)" || ko "password nao veio por stdin"
 grep -qE 'fct_exec build .*fields' $VPN && ko "fct_exec build com campos em argv" || ok "codigo: build sem campos em argv"
 # Prova com ps: auxiliar a espera de stdin; o segredo ainda nao entrou e nunca entra em argv.
@@ -572,8 +572,8 @@ for c in "up" "down" "status" "status --json" "config" "fcprofile show"; do
   OUT=$($VPN ${=c} 2>&1); all+="$OUT"
   not_contains "sem utilizador em '$c'" "utilizador.teste"
 done
-[[ "$all" == *"FORTICLIENT_USER=<REDIGIDO>"* ]] && ok "config: FORTICLIENT_USER=<REDIGIDO>" || ko "config sem redacao"
-[[ "$all" == *"<string>&lt;REDIGIDO&gt;</string>"* ]] && ok "fcprofile show: user redigido" || ko "fcprofile show sem redacao"
+[[ "$all" == *"FORTICLIENT_USER=<REDACTED>"* ]] && ok "config: FORTICLIENT_USER=<REDACTED>" || ko "config sem redacao"
+[[ "$all" == *"<string>&lt;REDACTED&gt;</string>"* ]] && ok "fcprofile show: user redigido" || ko "fcprofile show sem redacao"
 ! grep -q "utilizador.teste" $VPN_CLI_LOG && ok "utilizador fora do log" || ko "utilizador no log"
 cfg "$FC"$'\nFORTICLIENT_USER=x"y'; expect "utilizador invalido recusado sem eco" 3 $VPN status; not_contains "sem eco" 'x"y'
 emails=$(grep -rhoE '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[a-z]{2,}' $here/../docs $here/../README.md $here/../config.example | grep -vE '@(vpn\.)?example\.(com|org)$' | sort -u)
@@ -586,13 +586,13 @@ UTUN99=$'utun7: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1400\n\tinet 10
 cfg "$FC"
 reset_fake; fake ifconfig_extra "$UTUN218"
 expect "D5: tunel do perfil -> ligado" 0 $VPN status
-not_contains "D5: sem aviso de dois tuneis" "dois tuneis"
-contains "D5: identifica o tunel como deste backend" "o deste backend"
-contains "D6: mostra a interface do perfil" "tunel:       utun9 10.0.3.4"
+not_contains "D5: sem aviso de two active tunnels" "two active tunnels"
+contains "D5: identifica o tunel comthis backend's" "this backend's"
+contains "D6: mostra a interface do perfil" "tunnel:      utun9 10.0.3.4"
 reset_fake; print "501 /Library/Application Support/Fortinet/FortiClient/bin/iked" > $FAKE_DIR/procs
 expect "D6: so iked (outro perfil) -> desligado" 4 $VPN status
-contains "D6: tunel de outro perfil" "de outro perfil"
-not_contains "D6: sem aviso de dois tuneis" "dois tuneis"
+contains "D6: tunel from another profile" "from another profile"
+not_contains "D6: sem aviso de two active tunnels" "two active tunnels"
 reset_fake Disconnected Connected
 expect "D6: so servico NE (outro perfil) -> desligado" 4 $VPN status -q
 reset_fake; fake ifconfig_extra "$UTUN99"
@@ -600,7 +600,7 @@ expect "D6: utun fora da faixa -> desligado" 4 $VPN status -q
 cfg "$FC"$'\nFORTICLIENT_TUNNEL_NET=10.99.0.0/16'
 expect "D6: faixa configurada -> ligado" 0 $VPN status -q
 cfg "$FC"$'\nFORTICLIENT_TUNNEL_NET=10.99.0.0'; expect "D6: faixa invalida -> 3" 3 $VPN status
-# (o aviso de "dois tuneis" quando o backend nao e o dono do tunel FortiClient
+# (o aviso de "two active tunnels" quando o backend nao e o dono do tunel FortiClient
 #  e testado na seccao do backend 'demo', ja que o forticlient e dono do seu tunel.)
 cfg "$FC"; reset_fake
 
@@ -611,7 +611,7 @@ done
 cfg "$FC"$'\nFORTICLIENT_P12PATH=/Users/x/certs/cliente..v2.p12'; expect "P12PATH com '..' no nome aceite" 4 $VPN status -q
 print -n p12 > $T/c.p12; chmod 644 $T/c.p12
 cfg "$FC"$'\nFORTICLIENT_MODE=real\nFORTICLIENT_P12PATH='"$T"$'/c.p12'
-expect "modo real: p12 legivel por outros -> 3" 3 realx $VPN up; contains "mensagem p12" "tem de ser 600 ou 400"
+expect "modo real: p12 legivel por outros -> 3" 3 realx $VPN up; contains "mensagem p12" "it must be 600 or 400"
 chmod 600 $T/c.p12; expect "modo real: p12 600 passa a verificacao (sem socket -> 8)" 8 realx $VPN up
 ln -s $T/c.p12 $T/c-link.p12
 cfg "$FC"$'\nFORTICLIENT_MODE=real\nFORTICLIENT_P12PATH='"$T"$'/c-link.p12'; expect "modo real: p12 por link -> 3" 3 realx $VPN up
@@ -619,7 +619,7 @@ cfg "$FC"$'\nFORTICLIENT_MODE=real\nFORTICLIENT_P12PATH='"$T"$'/c-link.p12'; exp
 print "== D9: modo real sem FortiClient"
 cfg "$FC"$'\nFORTICLIENT_MODE=real'
 VPN_CLI_FCT_HOME=$T/nao-existe expect "real sem FortiClient: up -> 8" 8 realx $VPN up
-contains "mensagem" "FortiClient nao encontrado"
+contains "mensagem" "FortiClient not found"
 VPN_CLI_FCT_HOME=$T/nao-existe expect "real sem FortiClient: down -> 8" 8 realx $VPN down
 VPN_CLI_FCT_HOME=$T/nao-existe expect "real sem FortiClient: status -> 8" 8 realx $VPN status
 cfg "$FC"; VPN_CLI_FCT_HOME=$T/nao-existe expect "dry-run sem FortiClient: up -> 8" 8 $VPN up
@@ -630,7 +630,7 @@ expect "fcprofile show"               0 $VPN fcprofile show
 print -r -- "$OUT" > $T/profile.plist
 plutil -lint $T/profile.plist >/dev/null && ok "plist valido (plutil -lint)" || ko "plist invalido" "$OUT"
 contains "porta SAML"               "<key>ike_saml_port</key>"
-contains "TODO estrutura"           "estrutura de topo por confirmar"
+contains "TODO estrutura"           "top-level structure to be confirmed"
 not_contains "sem preshared_key"    "preshared_key"
 not_contains "sem password"         "<key>password</key>"
 expect "fcprofile apply recusado"     9 $VPN fcprofile apply
@@ -661,22 +661,22 @@ mkcopy vpn-short "$MANGLE"
 XS=$T/root/bin/vpn-short
 cfg "$FC"; reset_fake; : > $VPN_CLI_LOG
 FCT_MANGLE='head -c 1238' expect "pacote de 1238 B (o do sec. 6) recusado" 1 $XS up
-contains "mensagem da guarda" "recusado: pacote connect com 1238 bytes"
+contains "mensagem da guarda" "refused: connect packet with 1238 bytes"
 not_contains "nada mostrado como pronto" "[dry-run]"
 FCT_MANGLE='head -c 29375' expect "pacote com 29375 B recusado" 1 $XS up -q
 FCT_MANGLE='cat; printf x' expect "pacote com 29377 B recusado" 1 $XS up -q
 FCT_MANGLE='head -c 0' expect "pacote vazio recusado" 1 $XS down -q
 FCT_MANGLE='{ printf "\x00\x10\x00\x00"; tail -c +5; }' expect "comprimento declarado incoerente recusado" 1 $XS up
-contains "declarados 4096" "declarados 4096"
+contains "declared 4096" "declared 4096"
 FCT_MANGLE='cat' expect "controlo: pacote intacto passa" 11 $XS up -q
-grep -q 'recusado: pacote connect com 1238 bytes' $VPN_CLI_LOG && ok "recusa registada no log" || ko "recusa fora do log"
+grep -q 'refused: connect packet with 1238 bytes' $VPN_CLI_LOG && ok "recusa registada no log" || ko "recusa fora do log"
 # Ponto de envio: copia sem a guarda do dispatch; a guarda de fct_send_real tem
 # de travar sozinha, contra o mock (nada chega ao mock).
 mkcopy vpn-auth-short 'rep("  fct_assert_sendable \"$msg\" \"$kind\"\n\n  if ! be_forticlient_dry_run", "  :\n\n  if ! be_forticlient_dry_run"); '"$MANGLE"
 grep -c 'fct_assert_sendable "$msg" "$kind"' $T/root/bin/vpn-auth-short | grep -qx 1 && ok "copia sem a guarda do dispatch (so a do envio)" || ko "copia vpn-auth-short"
 cfg "$FC"$'\nFORTICLIENT_MODE=real'; scn action=close tunnel=up; n0=$(mock_n)
 FCT_MANGLE='head -c 1238' RSOCK=$MOCK expect "ponto de envio: pacote curto recusado" 1 realx $T/root/bin/vpn-auth-short up -t 2
-contains "ponto de envio: guarda" "recusado: pacote connect com 1238 bytes"
+contains "ponto de envio: guarda" "refused: connect packet with 1238 bytes"
 FCT_MANGLE='cat; printf x' RSOCK=$MOCK expect "ponto de envio: pacote longo recusado" 1 realx $T/root/bin/vpn-auth-short up -t 2
 FCT_MANGLE='perl -0777 -pe "substr(\$_, 8, 1) = chr(5)"' RSOCK=$MOCK expect "ponto de envio: msgtype trocado recusado" 1 realx $T/root/bin/vpn-auth-short up -t 2
 [[ "$(mock_n)" == "$n0" ]] && ok "ponto de envio: nada chegou ao mock" || ko "o mock recebeu $(( $(mock_n) - n0 )) ligacoes"
@@ -684,7 +684,7 @@ FCT_MANGLE='perl -0777 -pe "substr(\$_, 8, 1) = chr(5)"' RSOCK=$MOCK expect "pon
 # guardas da shell; o auxiliar recusa sozinho.
 mkcopy vpn-noguard 'rep("fct_assert_sendable() {   # hex kind\n", "fct_assert_sendable() {   # hex kind\n  return 0\n"); '"$MANGLE"
 FCT_MANGLE='head -c 1238' RSOCK=$MOCK expect "auxiliar send: pacote curto recusado sem as guardas da shell" 1 realx $T/root/bin/vpn-noguard up -t 2
-contains "auxiliar send: mensagem" "guarda: pacote do msgtype 1 com 1238 bytes"
+contains "auxiliar send: mensagem" "guard: msgtype 1 packet with 1238 bytes"
 [[ "$(mock_n)" == "$n0" ]] && ok "auxiliar send: nada chegou ao mock" || ko "o mock recebeu ligacoes"
 FCT_MANGLE='cat' RSOCK=$MOCK expect "ponto de envio: pacote completo chega ao mock e liga (0)" 0 realx $T/root/bin/vpn-auth-short up -q -t 3
 command rm -f $FAKE_DIR/ifconfig_extra
@@ -747,7 +747,7 @@ OUTV=$(python3 -I $PKTCHK $T/pkt-dh.bin A 2>&1); (( $? == 1 )) && [[ "$OUTV" == 
   && ok "pktchk recusa o dh_groups_new vazio da 0.10.2 (sec. 20.4a)" || ko "pktchk dh_groups_new" "$OUTV"
 cfg "$FC"$'\nFORTICLIENT_XAUTH=no'
 expect "opcao B (FORTICLIENT_XAUTH=no) -> 11" 11 $VPN up
-contains "connect mostra a opcao B" "xauth:      opcao B (xauth_enabled=0"
+contains "connect mostra a opcao B" "xauth:      option B (xauth_enabled=0"
 not_contains "opcao B sem user" '"user"'
 not_contains "opcao B sem password" '"password"'
 FCT_MANGLE="tee $T/pkt-b.bin" expect "connect (opcao B) capturado" 11 $XS up -q
@@ -755,7 +755,7 @@ python3 -I $PKTCHK $T/pkt-b.bin B >/dev/null 2>&1 && ok "connect B: xauth_enable
 cfg $'BACKEND=forticlient\nFORTICLIENT_VPNNAME=example-vpn\nFORTICLIENT_SERVER=vpn.example.com\nFORTICLIENT_XAUTH=no'
 expect "opcao B sem FORTICLIENT_USER e aceite" 11 $VPN up -q
 cfg $'BACKEND=forticlient\nFORTICLIENT_VPNNAME=example-vpn\nFORTICLIENT_SERVER=vpn.example.com'
-expect "opcao A (omissao) sem FORTICLIENT_USER: up -> 3" 3 $VPN up; contains "mensagem" "FORTICLIENT_XAUTH=yes exige FORTICLIENT_USER para o up"
+expect "opcao A (omissao) sem FORTICLIENT_USER: up -> 3" 3 $VPN up; contains "mensagem" "FORTICLIENT_XAUTH=yes requires FORTICLIENT_USER for up"
 not_contains "up sem user: nada montado" "[dry-run]"
 # Nota do qa (0.7.0): so o up exige o user; status, down e config continuam.
 expect "opcao A sem user: status continua (4)" 4 $VPN status
@@ -763,7 +763,7 @@ expect "opcao A sem user: down continua (11)" 11 $VPN down -q
 expect "opcao A sem user: config continua (0)" 0 $VPN config
 cfg $'BACKEND=forticlient\nFORTICLIENT_VPNNAME=example-vpn\nFORTICLIENT_SERVER=vpn.example.com\nFORTICLIENT_MODE=real\nFORTICLIENT_PSK_FROM_KEYCHAIN=no\nFORTICLIENT_PASS_FROM_KEYCHAIN=no'
 expect "opcao A sem user, modo real: up -> 3 antes de enviar" 3 realx $VPN up
-expect "opcao A sem user, modo real: down nao exige user (0, ja desligado)" 0 realx $VPN down
+expect "opcao A sem user, modo real: down nao exige user (0, already disconnected)" 0 realx $VPN down
 cfg "$FC"$'\nFORTICLIENT_XAUTH=talvez'; expect "FORTICLIENT_XAUTH invalido -> 3" 3 $VPN status
 cfg "$FC"$'\nFORTICLIENT_SAML=no\nFORTICLIENT_SAML_PORT=8443\nFORTICLIENT_EXTERNAL_BROWSER=yes'
 expect "SAML/porta/browser do config" 11 $VPN up
@@ -775,18 +775,18 @@ FCT_MANGLE="tee $T/pkt-d.bin" expect "disconnect capturado" 11 $XS down -q
 python3 -I $PKTCHK $T/pkt-d.bin disconnect >/dev/null 2>&1 && ok "disconnect: 148 B, cabecalho 148/0/5, so o server, resto a zero" || ko "disconnect" "$(python3 -I $PKTCHK $T/pkt-d.bin disconnect 2>&1 | tail -1)"
 # Guardas do DISCONNECT e mensagens (nit do qa: 'curto' so quando e curto).
 FCT_MANGLE='head -c 147' expect "disconnect com 147 B recusado" 1 $XS down
-contains "disconnect curto" "recusado: pacote disconnect com 147 bytes (declarados 148); tem de ter exatamente 148 (curto demais"
+contains "disconnect curto" "refused: disconnect packet with 147 bytes (declared 148); it must be exactly 148 (too short"
 FCT_MANGLE='head -c 20' expect "disconnect so com cabecalho recusado" 1 $XS down -q
 FCT_MANGLE='cat; printf x' expect "disconnect com 149 B recusado" 1 $XS down
-contains "disconnect grande: tamanho invalido" "com 149 bytes (declarados 148); tem de ter exatamente 148 (tamanho invalido)"
+contains "disconnect grande: tamanho invalido" "with 149 bytes (declared 148); it must be exactly 148 (invalid size)"
 FCT_MANGLE='cat; printf x' expect "connect com 29377 B recusado" 1 $XS up
-contains "connect grande: tamanho invalido" "(tamanho invalido)"
+contains "connect grande: tamanho invalido" "(invalid size)"
 not_contains "connect grande: nao diz curto" "curto demais"
 FCT_MANGLE='perl -0777 -pe "substr(\$_, 8, 1) = chr(1)"' expect "disconnect com msgtype 1 recusado" 1 $XS down
-contains "msgtype trocado" "com msgtype 1 (esperado 5)"
+contains "msgtype trocado" "with msgtype 1 (expected 5)"
 FCT_MANGLE='cat' expect "controlo: disconnect intacto passa" 11 $XS down -q
 cfg "$FC"$'\nFORTICLIENT_MODE=real'
-# O down real so envia com o tunel ligado (desligado e "ja desligado", 0).
+# O down real so envia com o tunel ligado (desligado e "already disconnected", 0).
 fake ifconfig_extra $'utun9: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1400\n\tinet 10.0.3.4 --> 10.0.3.4 netmask 0xffffffff'
 scn action=close tunnel=down; n0=$(mock_n)
 FCT_MANGLE='head -c 147' RSOCK=$MOCK expect "ponto de envio: disconnect curto recusado" 1 realx $T/root/bin/vpn-auth-short down -t 2
@@ -808,34 +808,34 @@ print "== 0.18.0 (#14): protocolo IKE/IPsec configuravel por perfil"
 FC14=$'BACKEND=forticlient\nFORTICLIENT_VPNNAME=acme\nFORTICLIENT_SERVER=vpn.acme.example\nFORTICLIENT_SAML=no\nFORTICLIENT_XAUTH=no\nFORTICLIENT_PSK_FROM_KEYCHAIN=no\nFORTICLIENT_PASS_FROM_KEYCHAIN=no'
 # --- Validacao de formato das novas chaves (die EX_CONFIG = 3) ---
 cfg "$FC14"$'\nFORTICLIENT_IKE_VERSION=3'
-expect "IKE version invalida -> 3" 3 $VPN status; contains "msg IKE version" "FORTICLIENT_IKE_VERSION invalido"
+expect "IKE version invalida -> 3" 3 $VPN status; contains "msg IKE version" "invalid FORTICLIENT_IKE_VERSION"
 cfg "$FC14"$'\nFORTICLIENT_IKE_MODE=turbo'
-expect "modo IKE invalido -> 3" 3 $VPN status; contains "msg modo" "FORTICLIENT_IKE_MODE invalido (main ou aggressive)"
+expect "modo IKE invalido -> 3" 3 $VPN status; contains "msg modo" "invalid FORTICLIENT_IKE_MODE (main or aggressive)"
 cfg "$FC14"$'\nFORTICLIENT_ADDR_MODE=manual'
-expect "manual sem IP -> 3" 3 $VPN status; contains "msg manual" "FORTICLIENT_ADDR_MODE=manual exige FORTICLIENT_ADDR_IP"
+expect "manual sem IP -> 3" 3 $VPN status; contains "msg manual" "FORTICLIENT_ADDR_MODE=manual requires FORTICLIENT_ADDR_IP"
 cfg "$FC14"$'\nFORTICLIENT_ADDR_IP=10.0.0.9'
-expect "ADDR_IP em mode-config -> 3" 3 $VPN status; contains "msg addr em mode-config" "so se usam com FORTICLIENT_ADDR_MODE=manual"
+expect "ADDR_IP em mode-config -> 3" 3 $VPN status; contains "msg addr em mode-config" "are only used with FORTICLIENT_ADDR_MODE=manual"
 cfg "$FC14"$'\nFORTICLIENT_P1_PROPOSALS=AES128-SHA1'
-expect "proposals sem | -> 3" 3 $VPN status; contains "msg proposals" "FORTICLIENT_P1_PROPOSALS invalido"
+expect "proposals sem | -> 3" 3 $VPN status; contains "msg proposals" "invalid FORTICLIENT_P1_PROPOSALS"
 cfg "$FC14"$'\nFORTICLIENT_P1_DHGROUP=99'
-expect "DH group fora da faixa -> 3" 3 $VPN status; contains "msg dhgroup" "FORTICLIENT_P1_DHGROUP invalido"
+expect "DH group fora da faixa -> 3" 3 $VPN status; contains "msg dhgroup" "invalid FORTICLIENT_P1_DHGROUP"
 cfg "$FC14"$'\nFORTICLIENT_P2_DHGROUP=20,14'
-expect "DH group fase 2 nao aceita lista -> 3" 3 $VPN status; contains "msg p2 dhgroup" "FORTICLIENT_P2_DHGROUP invalido"
+expect "DH group fase 2 nao aceita lista -> 3" 3 $VPN status; contains "msg p2 dhgroup" "invalid FORTICLIENT_P2_DHGROUP"
 cfg "$FC14"$'\nFORTICLIENT_P1_LIFETIME=10'
 expect "key life fase 1 curta -> 3" 3 $VPN status; contains "msg p1 lifetime" "FORTICLIENT_P1_LIFETIME"
 cfg "$FC14"$'\nFORTICLIENT_P2_LIFETIME_KB=500'
 expect "key life KB fora da faixa -> 3" 3 $VPN status; contains "msg p2 kb" "FORTICLIENT_P2_LIFETIME_KB"
 cfg "$FC14"$'\nFORTICLIENT_P1_DPD=talvez'
-expect "DPD nao-booleano -> 3" 3 $VPN status; contains "msg dpd" "FORTICLIENT_P1_DPD tem de ser yes ou no"
+expect "DPD nao-booleano -> 3" 3 $VPN status; contains "msg dpd" "FORTICLIENT_P1_DPD must be yes or no"
 cfg "$FC14"$'\nFORTICLIENT_P1_LOCALID=id com espaco'
-expect "local id com espaco -> 3" 3 $VPN status; contains "msg localid" "FORTICLIENT_P1_LOCALID invalido"
+expect "local id com espaco -> 3" 3 $VPN status; contains "msg localid" "invalid FORTICLIENT_P1_LOCALID"
 cfg "$FC14"$'\nFORTICLIENT_SERVERS=gw1.example, nao valido!'
-expect "SERVERS com host invalido -> 3" 3 $VPN status; contains "msg servers" "FORTICLIENT_SERVERS invalido"
+expect "SERVERS com host invalido -> 3" 3 $VPN status; contains "msg servers" "invalid FORTICLIENT_SERVERS"
 # nit do security: uma lista so de separadores e recusada na camada da config.
 cfg "$FC14"$'\nFORTICLIENT_SERVERS=,,,'
-expect "SERVERS so com virgulas -> 3" 3 $VPN status; contains "msg servers so separadores" "so separadores/espacos, nenhum gateway"
+expect "SERVERS so com virgulas -> 3" 3 $VPN status; contains "msg servers so separadores" "only separators/spaces, no gateway"
 cfg "$FC14"$'\nFORTICLIENT_P1_DHGROUP=,,,'
-expect "P1_DHGROUP so com virgulas -> 3" 3 $VPN status; contains "msg dhgroup so separadores" "FORTICLIENT_P1_DHGROUP invalido"
+expect "P1_DHGROUP so com virgulas -> 3" 3 $VPN status; contains "msg dhgroup so separadores" "invalid FORTICLIENT_P1_DHGROUP"
 cfg "$FC14"$'\nFORTICLIENT_DESCRIPTION=linha1\\nlinha2'
 expect "descricao de uma linha" 4 $VPN status   # \\n literal (backslash-n), nao quebra: valido
 # --- Default inalterado: um perfil sem as chaves novas monta o mesmo pacote ---
@@ -873,15 +873,15 @@ assert u(0x51b0) == 14 and u(0x51d4) == 3600 and u(0x51d8) == 0  # p2 dh/keylife
 assert u(0x51e0) == 0                                       # p2_pfs_enabled=0
 PYALT
 expect "combo alternativo: resumo dry-run detalhado -> 11" 11 $VPN up   # sem -q: imprime o resumo
-contains "dry-run mostra ike v1/main" "ike:        v1 modo main"
+contains "dry-run mostra ike v1/main" "ike:        v1 mode main"
 contains "dry-run mostra phase1" "phase1:     AES256|SHA256; DH 14 5"
 contains "dry-run mostra phase2 e PFS" "PFS no"
-contains "dry-run mostra enderecamento manual" "enderecamento manual (10.9.0.5 255.255.255.0)"
+contains "dry-run mostra enderecamento manual" "address assignment manual (10.9.0.5 255.255.255.0)"
 # --- Multiplos gateways: lista ordenada, sem repetidos, visivel no dry-run ---
 cfg "$FC14"$'\nFORTICLIENT_SERVERS=gw2.example, gw3.example gw2.example'
 reset_fake
 expect "gateways: up simulado -> 11" 11 $VPN up   # sem -q: imprime a linha gateways:
-contains "dry-run: failover ordenado e deduplicado" "gateways:   3 (failover por ordem): vpn.acme.example, gw2.example, gw3.example; este pacote usa vpn.acme.example"
+contains "dry-run: failover ordenado e deduplicado" "gateways:   3 (failover in order): vpn.acme.example, gw2.example, gw3.example; this packet uses vpn.acme.example"
 # (A descricao em 'profile list' e testada na seccao de perfis nomeados, abaixo.)
 cfg "$FC"; reset_fake
 
@@ -899,14 +899,14 @@ reset_fake; cfg "$FC"$'\nFORTICLIENT_MODE=real\nFORTICLIENT_REPLY_TIMEOUT=1'; : 
 n0=$(mock_n)
 scn action=close tunnel=up
 RSOCK=$MOCK expect "real A: up contra o mock, sem resposta, tunel aparece -> 0" 0 realx $VPN up -t 3
-contains "real A: entregue sem resposta" "pedido connect entregue ao fctctld (sem resposta: eof)"
-contains "real A: ligado" "ligado"
+contains "real A: entregue sem resposta" "connect request delivered to fctctld (no reply: eof)"
+contains "real A: ligado" "connected"
 python3 -I $PKTCHK $T/mock-rx.bin A --user $U >/dev/null 2>&1 && ok "real A: bytes recebidos = pacote do sec. 13 com o utilizador real" || ko "real A" "$(python3 -I $PKTCHK $T/mock-rx.bin A --user $U 2>&1)"
-python3 -I $PKTCHK $T/mock-rx.bin A >/dev/null 2>&1 && ko "real A: o user saiu redigido no envio real" || ok "real A: o user enviado nao e o marcador <REDIGIDO>"
+python3 -I $PKTCHK $T/mock-rx.bin A >/dev/null 2>&1 && ko "real A: o user saiu redigido no envio real" || ok "real A: o user enviado nao e o marcador <REDACTED>"
 not_contains "real A: user fora do ecra" "$U"
 ! grep -q "$U" $VPN_CLI_LOG && ok "real A: user fora do log (D4)" || ko "real A: user no log"
 ! grep -q 'real: .*sha256' $VPN_CLI_LOG && ok "real: o log nao tem SHA-256 do pacote (o user seria adivinhavel)" || ko "sha256 no log real"
-grep -q 'real: connect msgtype=1 bytes=29376 rc=0 resposta: nenhuma (eof)' $VPN_CLI_LOG && ok "real: log com tamanho e resposta" || ko "log real" "$(tail -3 $VPN_CLI_LOG)"
+grep -q 'real: connect msgtype=1 bytes=29376 rc=0 reply: none (eof)' $VPN_CLI_LOG && ok "real: log com tamanho e resposta" || ko "log real" "$(tail -3 $VPN_CLI_LOG)"
 expect "real: ja ligado -> 0 sem novo envio" 0 realx $VPN up -q; [[ "$(mock_n)" == $(( n0 + 1 )) ]] && ok "real: ja ligado nao enviou" || ko "envio a mais"
 scn action=close tunnel=down
 RSOCK=$MOCK expect "real: down contra o mock, tunel desaparece -> 0" 0 realx $VPN down -t 3
@@ -922,8 +922,8 @@ cfg "$FC"$'\nFORTICLIENT_MODE=real\nFORTICLIENT_XAUTH=no\nFORTICLIENT_SERVERS=gw
 scn action=close tunnel=none; n0=$(mock_n)
 RSOCK=$MOCK expect "failover: gw1 e gw2 sem tunel -> 5" 5 realx $VPN up -t 2
 [[ "$(mock_n)" == $(( n0 + 2 )) ]] && ok "failover: 2 CONNECTs enviados (um por gateway)" || ko "failover: $(mock_n) CONNECTs (esperado $(( n0 + 2 )))"
-contains "failover: avisou que ia tentar o proximo" "a tentar o proximo"
-contains "failover: erro final cita o ultimo de 2 gateways" "(ultimo de 2 gateways)"
+contains "failover: avisou que itrying the next one" "trying the next one"
+contains "failover: erro final cita o ultimo de 2 gateways" "(last of 2 gateways)"
 python3 -I - $T/mock-rx.bin <<'PYFO' && ok "failover: o ultimo CONNECT usou o 2.o gateway (gw2.example.net)" || ko "failover: server do ultimo pacote"
 import sys
 d = open(sys.argv[1], "rb").read()
@@ -939,36 +939,36 @@ reset_fake
 # Mapeamento da resposta (provisorio, sec. 9.5).
 cfg "$FC"$'\nFORTICLIENT_MODE=real\nFORTICLIENT_REPLY_TIMEOUT=1'
 scn reply=$(rep 1 int -15) tunnel=none
-RSOCK=$MOCK expect "resposta -15 ao connect -> 3 (credenciais)" 3 realx $VPN up -t 3; contains "mensagem -15" "o fctctld pediu credenciais (codigo -15)"
+RSOCK=$MOCK expect "resposta -15 ao connect -> 3 (credenciais)" 3 realx $VPN up -t 3; contains "mensagem -15" "fctctld asked for credentials (code -15)"
 scn reply=$(rep 1 int -3) tunnel=none
-RSOCK=$MOCK expect "resposta negativa ao connect -> 1" 1 realx $VPN up -t 3; contains "mensagem negativa" "o fctctld recusou o connect (codigo -3)"
+RSOCK=$MOCK expect "resposta negativa ao connect -> 1" 1 realx $VPN up -t 3; contains "mensagem negativa" "fctctld refused the connect (code -3)"
 scn reply=$(rep 1 int 0) tunnel=up
-RSOCK=$MOCK expect "resposta 0 ao connect + tunel -> 0" 0 realx $VPN up -t 3; contains "aceite" "pedido connect aceite pelo fctctld (codigo 0)"
+RSOCK=$MOCK expect "resposta 0 ao connect + tunel -> 0" 0 realx $VPN up -t 3; contains "aceite" "connect request accepted by fctctld (code 0)"
 reset_fake
 scn reply=$(rep 1 txt "Server vpn.example.com can not be resolved") tunnel=none
-RSOCK=$MOCK expect "texto de erro ao connect -> 1" 1 realx $VPN up -t 3; contains "texto de erro" "o fctctld recusou o connect: Server vpn.example.com can not be resolved"
+RSOCK=$MOCK expect "texto de erro ao connect -> 1" 1 realx $VPN up -t 3; contains "texto de erro" "fctctld refused the connect: Server vpn.example.com can not be resolved"
 : > $VPN_CLI_LOG
 scn reply=$(rep 1 txt "Invalid user $U") tunnel=none
-RSOCK=$MOCK expect "texto com o utilizador -> 1" 1 realx $VPN up -t 3; contains "utilizador redigido na resposta" "Invalid user <REDIGIDO>"
+RSOCK=$MOCK expect "texto com o utilizador -> 1" 1 realx $VPN up -t 3; contains "utilizador redigido na resposta" "Invalid user <REDACTED>"
 not_contains "resposta sem o utilizador" "$U"
 ! grep -q "$U" $VPN_CLI_LOG && ok "resposta: utilizador fora do log" || ko "utilizador no log"
 scn reply=$(rep 1 txt "Connecting to vpn") tunnel=up
-RSOCK=$MOCK expect "texto informativo + tunel -> 0" 0 realx $VPN up -t 3; contains "texto informativo" "o fctctld respondeu ao connect: Connecting to vpn"
+RSOCK=$MOCK expect "texto informativo + tunel -> 0" 0 realx $VPN up -t 3; contains "texto informativo" "fctctld replied to the connect: Connecting to vpn"
 reset_fake
 scn action=hold hold=3 tunnel=up
-RSOCK=$MOCK expect "sem resposta dentro do timeout + tunel -> 0" 0 realx $VPN up -t 4; contains "timeout" "sem resposta: timeout"
+RSOCK=$MOCK expect "sem resposta dentro do timeout + tunel -> 0" 0 realx $VPN up -t 4; contains "timeout" "no reply: timeout"
 reset_fake
 scn action=close tunnel=none
-RSOCK=$MOCK expect "sem resposta e sem tunel -> 5 (a tentativa pode continuar)" 5 realx $VPN up -t 2; contains "mensagem de timeout" "a tentativa pode continuar"
+RSOCK=$MOCK expect "sem resposta e sem tunel -> 5 (the attempt may continue)" 5 realx $VPN up -t 2; contains "mensagem de timeout" "the attempt may continue"
 scn reply=0500000000000000 tunnel=none
-RSOCK=$MOCK expect "resposta com cabecalho truncado -> 1" 1 realx $VPN up -t 2; contains "truncado" "cabecalho truncado"
+RSOCK=$MOCK expect "resposta com truncated header -> 1" 1 realx $VPN up -t 2; contains "truncado" "truncated header"
 scn reply=0800000000000000010000000000000000000000 tunnel=none
-RSOCK=$MOCK expect "resposta com comprimento < 20 -> 1" 1 realx $VPN up -t 2; contains "comprimento invalido" "comprimento invalido (8)"
+RSOCK=$MOCK expect "resposta com comprimento < 20 -> 1" 1 realx $VPN up -t 2; contains "comprimento invalido" "invalid length (8)"
 scn reply=2000000000000000010000000000000000000000ffff tunnel=none
-RSOCK=$MOCK expect "resposta com corpo truncado -> 1" 1 realx $VPN up -t 2; contains "corpo truncado" "corpo truncado"
+RSOCK=$MOCK expect "resposta com truncated body -> 1" 1 realx $VPN up -t 2; contains "truncated body" "truncated body"
 fake ifconfig_extra $'utun9: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1400\n\tinet 10.0.3.4 --> 10.0.3.4 netmask 0xffffffff'
 scn reply=$(rep 5 int -1) tunnel=down
-RSOCK=$MOCK expect "disconnect com -1 (sem sessao) e tunel em baixo -> 0" 0 realx $VPN down -t 3; contains "aviso -1" "o fctctld respondeu -1 ao disconnect"
+RSOCK=$MOCK expect "disconnect com -1 (sem sessao) e tunel em baixo -> 0" 0 realx $VPN down -t 3; contains "aviso -1" "fctctld replied -1 to the disconnect"
 reset_fake
 # Socket: inexistente, ficheiro normal, e (no caminho por omissao) dono que nao e o root.
 print x > $T/nao-e-socket
@@ -976,8 +976,8 @@ VPN_CLI_FCT_SOCKET=$T/nao-e-socket expect "socket que e um ficheiro -> 8" 8 $VPN
 mkcopy vpn-defsock 'rep("readonly FCT_SOCKET=\"${VPN_CLI_FCT_SOCKET:-/var/run/fctvpnctrl.sock}\"", "readonly FCT_SOCKET=\"${VPN_CLI_FCT_SOCKET:-'"$MOCK"'}\"")'
 if grep -q "VPN_CLI_FCT_SOCKET:-$MOCK" $T/root/bin/vpn-defsock && ! grep -q 'fctvpnctrl.sock}' $T/root/bin/vpn-defsock; then
   n0=$(mock_n); scn action=close tunnel=up
-  expect "socket por omissao que nao e do root -> 9" 9 env -u VPN_CLI_FCT_SOCKET $T/root/bin/vpn-defsock up -t 2
-  contains "mensagem do dono" "nao e do root"
+  expect "socket por omissao que is not owned by root -> 9" 9 env -u VPN_CLI_FCT_SOCKET $T/root/bin/vpn-defsock up -t 2
+  contains "mensagem do dono" "is not owned by root"
   [[ "$(mock_n)" == "$n0" ]] && ok "dono errado: nada enviado" || ko "dono errado: enviou"
 else
   ko "copia vpn-defsock nao redirecionou o caminho por omissao (teste nao corrido)"
@@ -1027,9 +1027,9 @@ n0=$(mock_n)
 scn reply=$(ev 1),$(ev 4 "Ipsec Phase 1 of server vpn.example.com is down: no proposal chosen for $UP (utilizador.teste)" -104) tunnel=none
 RSOCK=$MOCK expect "1 -> 4 (p1down) no mesmo fd -> 1" 1 realx $VPN up -t 5
 [[ "$(mock_n)" == $(( n0 + 1 )) ]] && ok "p1down: uma so ligacao (as duas mensagens no mesmo fd)" || ko "ligacoes: $(( $(mock_n) - n0 ))"
-contains "p1down: razao mostrada" "Phase 1 em baixo (p1down, codigo 4, detalhe -104): Ipsec Phase 1 of server vpn.example.com is down: no proposal chosen for <REDIGIDO> (<REDIGIDO>)"
-grep -q 'respostas=2 eventos=6:1,6:4 fim=ok' $VPN_CLI_LOG && ok "p1down: o cliente leu as 2 mensagens (log)" || ko "log p1down" "$(grep 'real: connect' $VPN_CLI_LOG | tail -1)"
-grep -q 'real: p1down razao: .*no proposal chosen for <REDIGIDO>' $VPN_CLI_LOG && ok "p1down: razao redigida no log" || ko "razao no log" "$(tail -3 $VPN_CLI_LOG)"
+contains "p1down: razao mostrada" "Phase 1 down (p1down, code 4, detail -104): Ipsec Phase 1 of server vpn.example.com is down: no proposal chosen for <REDACTED> (<REDACTED>)"
+grep -q 'replies=2 events=6:1,6:4 end=ok' $VPN_CLI_LOG && ok "p1down: o cliente leu as 2 mensagens (log)" || ko "log p1down" "$(grep 'real: connect' $VPN_CLI_LOG | tail -1)"
+grep -q 'real: p1down reason: .*no proposal chosen for <REDACTED>' $VPN_CLI_LOG && ok "p1down: razao redigida no log" || ko "razao no log" "$(tail -3 $VPN_CLI_LOG)"
 ! grep -qi "utilizador.teste" $VPN_CLI_LOG && ok "p1down: utilizador (qualquer caixa, e a parte local) fora do log" || ko "utilizador no log" "$(grep -i utilizador.teste $VPN_CLI_LOG)"
 not_contains "p1down: utilizador em maiusculas fora do ecra" "$UP"
 not_contains "p1down: corpo cru nao sai" "MARCADOR-CRU"
@@ -1038,9 +1038,9 @@ not_contains "p1down: corpo cru nao sai" "MARCADOR-CRU"
 : > $VPN_CLI_LOG
 scn reply=$(ev 1),$(ev 8) tunnel=up
 RSOCK=$MOCK expect "1 -> 8 (p1up) + tunel -> 0" 0 realx $VPN up -t 5
-contains "p1up mostrado" "Phase 1 estabelecida (p1up, codigo 8)"
-contains "p1up: ligado" "ligado"
-grep -q 'respostas=2 eventos=6:1,6:8 fim=eof' $VPN_CLI_LOG && ok "p1up: o cliente leu as 2 mensagens e so parou no eof" || ko "log p1up" "$(grep 'real: connect' $VPN_CLI_LOG | tail -1)"
+contains "p1up mostrado" "Phase 1 established (p1up, code 8)"
+contains "p1up: ligado" "connected"
+grep -q 'replies=2 events=6:1,6:8 end=eof' $VPN_CLI_LOG && ok "p1up: o cliente leu as 2 mensagens e so parou no eof" || ko "log p1up" "$(grep 'real: connect' $VPN_CLI_LOG | tail -1)"
 reset_fake
 
 scn reply=$(ev 1),$(ev 8) tunnel=none
@@ -1052,43 +1052,43 @@ s0=$SECONDS
 RSOCK=$MOCK expect "1 -> nada ate ao timeout -> 5" 5 realx $VPN up -t 2
 # Limite largo: o modo real recompila o auxiliar (R1, ~3 s) antes de enviar.
 (( SECONDS - s0 <= 8 )) && ok "1 -> nada: o up nao espera 2x o timeout ($(( SECONDS - s0 ))s)" || ko "demorou $(( SECONDS - s0 ))s"
-contains "1 -> nada: a negociar" "codigo 1: a negociar"
-grep -q 'respostas=1 eventos=6:1 fim=prazo' $VPN_CLI_LOG && ok "1 -> nada: parou no prazo" || ko "log prazo" "$(grep 'real: connect' $VPN_CLI_LOG | tail -1)"
+contains "1 -> nada: a negociar" "code 1: negotiating"
+grep -q 'replies=1 events=6:1 end=deadline' $VPN_CLI_LOG && ok "1 -> nada: parou no prazo" || ko "log prazo" "$(grep 'real: connect' $VPN_CLI_LOG | tail -1)"
 
 scn reply=$(ev 1) action=close tunnel=up
 RSOCK=$MOCK expect "1 -> eof + tunel -> 0 (o estado local decide)" 0 realx $VPN up -t 3
-contains "1 -> eof" "sem resultado da negociacao (eof)"
+contains "1 -> eof" "no negotiation result (eof)"
 reset_fake
 
 LONG="racoon: $(printf 'x%.0s' {1..1500}) fim"
 scn reply=$(ev 1),$(ev 6 "$LONG") tunnel=none
 RSOCK=$MOCK expect "1 -> 6 (racoon_error) -> 1" 1 realx $VPN up -t 5
-contains "racoon: razao mostrada" "o racoon/iked reportou um erro (codigo 6): racoon: xxx"
-r=${OUT#*codigo 6): }; r=${r%%$'\n'*}; (( ${#r} <= 512 )) && ok "racoon: razao limitada a 512 caracteres (${#r})" || ko "razao com ${#r}"
+contains "racoon: razao mostrada" "racoon/iked reported an error (code 6): racoon: xxx"
+r=${OUT#*code 6): }; r=${r%%$'\n'*}; (( ${#r} <= 512 )) && ok "racoon: razao limitada a 512 caracteres (${#r})" || ko "razao com ${#r}"
 
 scn reply=$(ev 1),$(ev 3 "" -105) tunnel=none
 RSOCK=$MOCK expect "1 -> 3 (servidor nao resolvido) -> 1" 1 realx $VPN up -t 5
-contains "3: motivo -105" "codigo 3, motivo -105: o servidor nao foi resolvido"
+contains "3: motivo -105" "code 3, reason -105: the server was not resolved"
 # Sec. 19: timeout de 123 s do fctctld = so code 3 / -104, sem texto.
 scn reply=$(ev 1),$(ev 3 "" -104) tunnel=none
 RSOCK=$MOCK expect "1 -> 3/-104 (timeout do fctctld) -> 1" 1 realx $VPN up -t 5
-contains "3: motivo -104" "codigo 3, motivo -104: Phase 1 em baixo ou sem resposta em 123 s"
+contains "3: motivo -104" "code 3, reason -104: Phase 1 down or no response within 123 s"
 # p1down explicito seguido do clear (3/-104): para no 4 e mostra a razao dele.
 scn reply=$(ev 1),$(ev 4 "phase1 negotiation failed" -1),$(ev 3 "" -104) tunnel=none
 RSOCK=$MOCK expect "1 -> 4 -> 3: decide o 4 com a razao" 1 realx $VPN up -t 5
-contains "4 antes do 3" "Phase 1 em baixo (p1down, codigo 4, detalhe -1): phase1 negotiation failed"
+contains "4 antes do 3" "Phase 1 down (p1down, code 4, detail -1): phase1 negotiation failed"
 scn reply=$(ev 3 "" -112) tunnel=none
 RSOCK=$MOCK expect "3/-112 -> 1" 1 realx $VPN up -t 5
-contains "3: motivo -112" "motivo -112: endereco interno invalido"
+contains "3: motivo -112" "reason -112: invalid internal address"
 fake ifconfig_extra $'utun9: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1400\n\tinet 10.0.3.4 --> 10.0.3.4 netmask 0xffffffff'
 scn reply=$(ev 3 "" 0) tunnel=down
 RSOCK=$MOCK expect "disconnect com 3/0 (desligada a pedido) -> 0" 0 realx $VPN down -t 3
-contains "3/0 no down" "motivo 0: desligada a pedido"
+contains "3/0 no down" "reason 0: disconnected on request"
 reset_fake
 
 scn reply=$(ev 4) tunnel=none
 RSOCK=$MOCK expect "4 sem razao, logo a 1.a -> 1" 1 realx $VPN up -t 5
-contains "4 sem razao" "p1down, codigo 4, detalhe 0): sem razao no corpo"
+contains "4 sem razao" "p1down, code 4, detail 0): no reason in the body"
 # Janela de 0x400 (sec. 18.1): sem NUL dentro dela, nao se le para alem dela.
 scn reply=$(ev 6 "$(printf 'r%.0s' {1..1100})") tunnel=none
 j=$($H send --socket $MOCK --timeout 1 --listen 2 < $T/pkt-d.bin)
@@ -1102,13 +1102,13 @@ hpid() { [[ -f $HF ]] && print -r -- "${$(<$HF)%% *}" }
 scn reply=$(ev 1),$(ev 8),$(ev 2) action=fd tunnel=up
 s0=$SECONDS; RSOCK=$MOCK expect "1 -> 8 -> 2 (tunel de pe) -> 0" 0 realx $VPN up -t 60
 (( SECONDS - s0 <= 20 )) && ok "2: o up volta logo, sem esperar pelo prazo ($(( SECONDS - s0 ))s de 60)" || ko "2: o up demorou $(( SECONDS - s0 ))s"
-contains "2: tunel estabelecido" "tunel estabelecido (codigo 2)"
+contains "2: tunel estabelecido" "tunnel established (code 2)"
 not_contains "2: sem aviso de queda" "pode cair"
-contains "2: mostra a interface e as rotas do tunel (sem o proprio endereco nem multicast)" "tunel: utun9 10.0.3.4; 1 rotas por ele: 10.20/16"
-grep -q 'eventos=6:1,6:8,6:2 fim=ok' $VPN_CLI_LOG && ok "2: e decisivo (log)" || ko "log p2up" "$(grep 'real: connect' $VPN_CLI_LOG)"
+contains "2: mostra a interface e as rotas do tunel (sem o proprio endereco nem multicast)" "tunnel: utun9 10.0.3.4; 1 routes through it: 10.20/16"
+grep -q 'events=6:1,6:8,6:2 end=ok' $VPN_CLI_LOG && ok "2: e decisivo (log)" || ko "log p2up" "$(grep 'real: connect' $VPN_CLI_LOG)"
 HP=$(hpid); sleep 2
 RSOCK=$MOCK expect "o tunel continua de pe depois de o up sair" 0 realx $VPN status
-contains "status mostra o processo que segura o fd" "mantido pelo processo $HP"
+contains "status mostra o processo que segura o fd" "held by process $HP"
 [[ ! -s $T/fd-closed ]] && ok "o fd de controlo continua aberto" || ko "o fd fechou"
 [[ "$(mock_n)" == $(( n0 + 1 )) ]] && ok "o processo usa o mesmo socket (uma so ligacao)" || ko "ligacoes: $(( $(mock_n) - n0 ))"
 [[ "$(command ps -o command= -p $HP)" == "fct-msg hold" ]] && ok "processo: argv so 'fct-msg hold'" || ko "argv do hold" "$(command ps -o command= -p $HP)"
@@ -1117,9 +1117,9 @@ contains "status mostra o processo que segura o fd" "mantido pelo processo $HP"
 [[ "$(stat -f %Lp $HF)" == 600 ]] && ok "ficheiro do processo com modo 600" || ko "modo de $HF"
 RSOCK=$MOCK expect "up com o tunel ja de pe -> 0, sem novo envio" 0 realx $VPN up -q; [[ "$(mock_n)" == $(( n0 + 1 )) ]] && ok "up repetido nao envia" || ko "up repetido enviou"
 scn action=close tunnel=down
-TZ=Asia/Tokyo RSOCK=$MOCK expect "0.14.7: noutro fuso o processo continua reconhecido" 0 realx $VPN status; contains "fuso" "mantido pelo processo $HP"
+TZ=Asia/Tokyo RSOCK=$MOCK expect "0.14.7: noutro fuso o processo continua reconhecido" 0 realx $VPN status; contains "fuso" "held by process $HP"
 RSOCK=$MOCK expect "down -> 0" 0 realx $VPN down -t 5
-contains "0.14.7: down sem resposta nao parece erro" "pedido para desligar entregue ao FortiClient; a confirmar"; not_contains "down: sem 'timeout' no ecra" "sem resposta"
+contains "0.14.7: down sem resposta nao parece erro" "disconnect request delivered to FortiClient; confirming"; not_contains "down: sem 'timeout' no ecra" "sem resposta"
 ! kill -0 $HP 2>/dev/null && [[ ! -e $HF ]] && ok "down: o processo terminou e o ficheiro foi apagado" || ko "down deixou o processo $HP"
 for i in {1..20}; do [[ -s $T/fd-closed ]] && break; sleep 0.1; done
 [[ -s $T/fd-closed ]] && ok "down: o fd de controlo fechou" || ko "down: fd ainda aberto"
@@ -1144,7 +1144,7 @@ HP=$(hpid); for i in {1..40}; do kill -0 ${HP:-999999} 2>/dev/null || break; sle
 # 0.14.7: dois `up` em paralelo deixavam dois processos e um so registo (orfao).
 reset_fake; n0=$(mock_n); scn reply=$(ev 1),$(ev 8),$(ev 2) gap=1 action=fd tunnel=up
 par=(); for k in 1 2; do ( RSOCK=$MOCK realx $VPN up -t 20 > $T/par$k 2>&1; print -r -- $? > $T/par$k.rc ) & par+=($!); done; wait $par
-[[ "$(sort -n $T/par1.rc $T/par2.rc | tr '\n' ' ')" == "0 7 " ]] && grep -q "outro 'fctvpn up' a decorrer" $T/par1 $T/par2 && ok "dois up em paralelo: um liga, o outro sai com 7" || ko "up em paralelo" "$(cat $T/par?.rc $T/par1 $T/par2)"
+[[ "$(sort -n $T/par1.rc $T/par2.rc | tr '\n' ' ')" == "0 7 " ]] && grep -q "another 'fctvpn up' is already running" $T/par1 $T/par2 && ok "dois up em paralelo: um liga, o outro sai com 7" || ko "up em paralelo" "$(cat $T/par?.rc $T/par1 $T/par2)"
 [[ "$(mock_n)" == $(( n0 + 1 )) ]] && ok "dois up em paralelo: um so envio" || ko "envios: $(( $(mock_n) - n0 ))"
 HP=$(hpid); [[ "$(holds | grep -vxF -- "${HOLDS0:-nenhum}")" == "$HP" ]] && ok "dois up em paralelo: um so processo, o registado" || ko "processos hold" "$(holds) / $HP"
 # O SIGTERM termina-o mesmo que o `up` tenha corrido com o TERM ignorado.
@@ -1173,15 +1173,15 @@ j=$($H send --socket $MOCK --timeout 1 --listen 5 < $T/pkt-d.bin)
 # p1up nao fecha o fd: com o servidor a segurar a ligacao, so para no prazo.
 scn reply=$(ev 1),$(ev 8) action=hold hold=4 tunnel=none
 s0=$SECONDS; j=$($H send --socket $MOCK --timeout 1 --listen 2 < $T/pkt-d.bin)
-[[ "$j" == *'"events":"6:1,6:8"'* && "$j" == *'"reply_status":"prazo"'* ]] && ok "send: depois do p1up a ligacao fica aberta ate ao prazo" || ko "p1up fechou cedo" "$j"
+[[ "$j" == *'"events":"6:1,6:8"'* && "$j" == *'"reply_status":"deadline"'* ]] && ok "send: depois do p1up a ligacao fica aberta ate ao prazo" || ko "p1up fechou cedo" "$j"
 sleep 2
 many=$(for i in {1..70}; do print -rn -- "$(ev 1),"; done)
 scn reply=${many%,} gap=0 tunnel=none
 j=$($H send --socket $MOCK --timeout 1 --listen 5 < $T/pkt-d.bin)
-[[ "$j" == *'"replies":64'* && "$j" == *'"reply_status":"limite (64 mensagens)"'* ]] && ok "send: para nas 64 mensagens" || ko "limite" "${j[1,300]}"
+[[ "$j" == *'"replies":64'* && "$j" == *'"reply_status":"limit (64 messages)"'* ]] && ok "send: para nas 64 mensagens" || ko "limite" "${j[1,300]}"
 scn reply=$(ev 1),0500 tunnel=none
 $H send --socket $MOCK --timeout 1 --listen 3 < $T/pkt-d.bin > $T/j 2>/dev/null; rc=$?
-(( rc == 1 )) && grep -q 'cabecalho truncado' $T/j && ok "send: 2.a mensagem truncada -> 1" || ko "truncada" "$rc $(cat $T/j)"
+(( rc == 1 )) && grep -q 'truncated header' $T/j && ok "send: 2.a mensagem truncada -> 1" || ko "truncada" "$rc $(cat $T/j)"
 cfg "$FC"; reset_fake
 
 print "== R1: no modo real o auxiliar e sempre recompilado (cache ignorada)"
@@ -1237,12 +1237,12 @@ VPN_CLI_CACHE=$C4 expect "R3: arranque normal" 11 $VPN up -q
 print "== R2: FORTICLIENT_P12PATH sem links no caminho e so 600/400"
 mkdir -p $T/p12dir; print -n p12 > $T/p12dir/c.p12; chmod 600 $T/p12dir/c.p12; ln -s $T/p12dir $T/p12lnk
 cfg "$FC"$'\nFORTICLIENT_MODE=real\nFORTICLIENT_P12PATH='"$T"$'/p12lnk/c.p12'
-expect "R2: link a meio do caminho -> 3" 3 realx $VPN up; contains "R2: mensagem do link" "passa por um link"
+expect "R2: link a meio do caminho -> 3" 3 realx $VPN up; contains "R2: mensagem do link" "goes through a link"
 cfg "$FC"$'\nFORTICLIENT_MODE=real\nFORTICLIENT_P12PATH='"$T"$'/p12dir/c.p12'
 for m in 700 100 000 640 604 500 200; do
   chmod $m $T/p12dir/c.p12; expect "R2: modo $m -> 3" 3 realx $VPN up
 done
-contains "R2: mensagem do modo" "tem de ser 600 ou 400"
+contains "R2: mensagem do modo" "it must be 600 or 400"
 for m in 600 400; do chmod $m $T/p12dir/c.p12; expect "R2: modo $m passa (sem socket -> 8)" 8 realx $VPN up; done
 chmod 600 $T/p12dir/c.p12
 
@@ -1250,9 +1250,9 @@ print "== R4: status coerente com FORTICLIENT_TUNNEL_NET personalizado"
 UTUN5=$'utun7: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1400\n\tinet 10.5.0.3 --> 10.5.0.3 netmask 0xffffffff'
 cfg "$FC"$'\nFORTICLIENT_TUNNEL_NET=10.5.0.0/24'; reset_fake; fake ifconfig_extra "$UTUN5"
 expect "R4: tunel na faixa personalizada -> ligado" 0 $VPN status
-contains "R4: texto diz que o tunel e deste backend" "FortiClient: tunel ATIVO, o deste backend (interface utun7 10.5.0.3)"
+contains "R4: texto diz que o tunel e deste backend" "FortiClient: tunnel ACTIVE, this backend's (interface utun7 10.5.0.3)"
 not_contains "R4: nao diz 'sem tunel'" "sem tunel ativo"
-not_contains "R4: sem aviso de dois tuneis" "dois tuneis"
+not_contains "R4: sem aviso de two active tunnels" "two active tunnels"
 expect "R4: json" 0 $VPN status --json
 print -r -- "$OUT" | python3 -I -c 'import json,sys; d=json.load(sys.stdin); assert d["state"]=="Connected" and d["forticlient_active"] is True and "utun7 10.5.0.3" in d["forticlient_detail"], d' \
   && ok "R4: json forticlient_active=true com o tunel do backend" || ko "R4: json incoerente" "$OUT"
@@ -1313,7 +1313,7 @@ wait $PSP
 python3 -I $PKTCHK $T/mock-rx.bin A --user $U --psk-file $T/psk.txt >/dev/null 2>&1 && ok "PSK: o mock recebeu o pacote com a PSK de teste no 0x160 (resto igual)" || ko "PSK no pacote" "$(python3 -I $PKTCHK $T/mock-rx.bin A --user $U --psk-file $T/psk.txt 2>&1)"
 not_contains "PSK: fora do ecra" "$TPSK"
 ! grep -qF -- "$TPSK" $VPN_CLI_LOG && ok "PSK: fora do log" || ko "PSK no log"
-grep -q 'real: PSK lida do Keychain' $VPN_CLI_LOG && ok "PSK: o log diz que foi lida (sem o valor)" || ko "log da PSK"
+grep -q 'real: PSK read from the Keychain' $VPN_CLI_LOG && ok "PSK: o log diz que foi lida (sem o valor)" || ko "log da PSK"
 (( $(wc -l < $T/ps-psk.log) > 100 )) && ! grep -qF -- "$TPSK" $T/ps-psk.log && ok "PSK: ausente do argv de todos os processos (ps amostrado durante o up)" || ko "PSK no ps ou amostra vazia"
 command rm -f $T/ps-psk.log $FAKE_DIR/ifconfig_extra $FAKE_DIR/route_iface
 # Gravador de argv/stdin (como no D2): a PSK so segue por stdin.
@@ -1342,14 +1342,14 @@ for c in 4 6; do
   (( rc == 1 )) && ok "PSK ecoada (codigo $c): up -> 1" || ko "PSK ecoada codigo $c: rc $rc" "$OUT"
   [[ "${(L)OUT}" != *"${(L)TPSK}"* ]] && ok "PSK ecoada (codigo $c): 0 ocorrencias no ecra (maiusculas ou nao)" || ko "PSK no ecra (codigo $c)" "$OUT"
   ! grep -qiF -- "$TPSK" $VPN_CLI_LOG && ok "PSK ecoada (codigo $c): 0 ocorrencias no log" || ko "PSK no log (codigo $c)"
-  [[ "$OUT" == *"falha IKE_AUTH: psk '<REDIGIDO>' recusada (<REDIGIDO>) para <REDIGIDO>"* ]] && ok "PSK ecoada (codigo $c): razao mostrada com PSK e user redigidos" || ko "razao redigida (codigo $c)" "$OUT"
-  grep -q "razao: falha IKE_AUTH: psk '<REDIGIDO>' recusada (<REDIGIDO>)" $VPN_CLI_LOG && ok "PSK ecoada (codigo $c): razao redigida no log" || ko "log da razao (codigo $c)" "$(tail -3 $VPN_CLI_LOG)"
+  [[ "$OUT" == *"falha IKE_AUTH: psk '<REDACTED>' recusada (<REDACTED>) para <REDACTED>"* ]] && ok "PSK ecoada (codigo $c): razao mostrada com PSK e user redigidos" || ko "razao redigida (codigo $c)" "$OUT"
+  grep -q "reason: falha IKE_AUTH: psk '<REDACTED>' recusada (<REDACTED>)" $VPN_CLI_LOG && ok "PSK ecoada (codigo $c): razao redigida no log" || ko "log da razao (codigo $c)" "$(tail -3 $VPN_CLI_LOG)"
 done
 # Texto livre noutro msgtype (caminho 0.9.0) com a PSK -> tambem redigido.
 reset_fake; cfg "$FC$PK"; : > $VPN_CLI_LOG
 scn reply=$(rep 1 txt "Invalid psk $TPSK") tunnel=none
 OUT=$(realx env VPN_CLI_FCT_SOCKET=$MOCK $VPN up -t 3 2>&1)
-[[ "${(L)OUT}" != *"${(L)TPSK}"* && "$OUT" == *"Invalid psk <REDIGIDO>"* ]] && ok "PSK em texto de erro (msgtype 1): redigida no ecra" || ko "PSK texto msgtype 1" "$OUT"
+[[ "${(L)OUT}" != *"${(L)TPSK}"* && "$OUT" == *"Invalid psk <REDACTED>"* ]] && ok "PSK em texto de erro (msgtype 1): redigida no ecra" || ko "PSK texto msgtype 1" "$OUT"
 ! grep -qiF -- "$TPSK" $VPN_CLI_LOG && ok "PSK em texto de erro: fora do log" || ko "PSK no log (texto)"
 # 0.12.2 (achado do qa): PSK com metacaracteres de padrao -> continua redigida.
 print -rn -- "$MPSK" > $T/mpsk.txt
@@ -1358,7 +1358,7 @@ for c in 4 6 txt; do
   if [[ $c == txt ]]; then scn reply=$(rep 1 txt "Invalid psk $MPSK / ${(L)MPSK}") tunnel=none
   else scn reply=$(ev 1),$(ev $c "psk $MPSK recusada (${(U)MPSK})") tunnel=none; fi
   OUT=$(realx env VPN_CLI_FCT_SOCKET=$MOCK $VPN up -t 5 2>&1)
-  [[ "${(L)OUT}" != *"${(L)MPSK}"* && "$OUT" == *"<REDIGIDO>"* ]] && ok "PSK com metacaracteres ($c): 0 ocorrencias no ecra" || ko "PSK com metacaracteres no ecra ($c)" "$OUT"
+  [[ "${(L)OUT}" != *"${(L)MPSK}"* && "$OUT" == *"<REDACTED>"* ]] && ok "PSK com metacaracteres ($c): 0 ocorrencias no ecra" || ko "PSK com metacaracteres no ecra ($c)" "$OUT"
   ! grep -qiF -- "$MPSK" $VPN_CLI_LOG && ok "PSK com metacaracteres ($c): 0 ocorrencias no log" || ko "PSK com metacaracteres no log ($c)"
 done
 python3 -I $PKTCHK $T/mock-rx.bin A --user $U --psk-file $T/mpsk.txt >/dev/null 2>&1 && ok "PSK com metacaracteres: chega intacta ao 0x160" || ko "PSK meta no pacote" "$(python3 -I $PKTCHK $T/mock-rx.bin A --user $U --psk-file $T/mpsk.txt 2>&1)"
@@ -1366,25 +1366,25 @@ python3 -I $PKTCHK $T/mock-rx.bin A --user $U --psk-file $T/mpsk.txt >/dev/null 
 reset_fake; cfg "$FC$PK"; : > $VPN_CLI_LOG
 scn reply=$(ev 1),$(ev 4 "Ipsec Phase 1 is down: no proposal chosen" -104) tunnel=none
 OUT=$(realx env VPN_CLI_FCT_SOCKET=$MOCK $VPN up -t 5 2>&1)
-[[ "$OUT" == *"Phase 1 em baixo (p1down, codigo 4, detalhe -104): Ipsec Phase 1 is down: no proposal chosen"* && "$OUT" != *"<REDIGIDO>"* ]] && ok "sem PSK na razao: texto intacto, sem marcadores" || ko "razao sem PSK alterada" "$OUT"
-grep -q 'real: p1down razao: Ipsec Phase 1 is down: no proposal chosen$' $VPN_CLI_LOG && ok "sem PSK na razao: log intacto" || ko "log sem PSK" "$(tail -3 $VPN_CLI_LOG)"
+[[ "$OUT" == *"Phase 1 down (p1down, code 4, detail -104): Ipsec Phase 1 is down: no proposal chosen"* && "$OUT" != *"<REDACTED>"* ]] && ok "sem PSK na razao: texto intacto, sem marcadores" || ko "razao sem PSK alterada" "$OUT"
+grep -q 'real: p1down reason: Ipsec Phase 1 is down: no proposal chosen$' $VPN_CLI_LOG && ok "sem PSK na razao: log intacto" || ko "log sem PSK" "$(tail -3 $VPN_CLI_LOG)"
 # Fora do modo real (sem PSK lida) a redacao nao atua.
 grep -q '^typeset -ga FCT_SECRETS=()$' $VPN && ok "FCT_SECRETS comeca vazia" || ko "FCT_SECRETS"
 # 2) Item inexistente: 3, mensagem clara, NADA enviado.
 reset_fake; cfg "$FC$PK"$'\nFORTICLIENT_PSK_ACCOUNT=nao-existe'; n0=$(mock_n)
 RSOCK=$MOCK expect "PSK: item inexistente -> 3" 3 realx $VPN up -t 3
-contains "PSK: mensagem do item em falta" "PSK nao encontrada no Keychain (servico \"$KCS\", conta \"nao-existe\""
+contains "PSK: mensagem do item em falta" "PSK not found in the Keychain (service \"$KCS\", account \"nao-existe\""
 contains "PSK: diz como gravar" "security add-generic-password -s $KCS -a nao-existe -w"
 [[ "$(mock_n)" == "$n0" ]] && ok "PSK: item em falta nao enviou nada" || ko "PSK: enviou sem PSK"
 # Conta = utilizador (sensivel): redigida na mensagem (D4).
 cfg "$FC$PK"$'\nFORTICLIENT_PSK_ACCOUNT='"$U"
 RSOCK=$MOCK expect "PSK: conta igual ao user, em falta -> 3" 3 realx $VPN up -t 3
-not_contains "PSK: user redigido na mensagem" "$U"; contains "PSK: marcador" "conta \"<REDIGIDO>\""
+not_contains "PSK: user redigido na mensagem" "$U"; contains "PSK: marcador" "account \"<REDACTED>\""
 # 3) Keychain inexistente; PSK longa demais: 3, nada enviado.
 cfg "$FC"$'\nFORTICLIENT_MODE=real\nFORTICLIENT_PSK_FROM_KEYCHAIN=yes\nFORTICLIENT_PSK_KEYCHAIN='"$T"$'/nao-existe.keychain-db'
-RSOCK=$MOCK expect "PSK: keychain inexistente -> 3" 3 realx $VPN up -t 3; contains "PSK: keychain em falta" "o keychain FORTICLIENT_PSK_KEYCHAIN nao existe"
+RSOCK=$MOCK expect "PSK: keychain inexistente -> 3" 3 realx $VPN up -t 3; contains "PSK: keychain em falta" "the keychain FORTICLIENT_PSK_KEYCHAIN does not exist"
 cfg "$FC$PK"$'\nFORTICLIENT_PSK_ACCOUNT=longa'
-RSOCK=$MOCK expect "PSK: 81 bytes -> 3" 3 realx $VPN up -t 3; contains "PSK: longa demais" "tem 81 bytes; o CONNECT aceita no maximo 80"
+RSOCK=$MOCK expect "PSK: 81 bytes -> 3" 3 realx $VPN up -t 3; contains "PSK: longa demais" "has 81 bytes; the CONNECT accepts at most 80"
 not_contains "PSK longa fora do ecra" "pppppppppp"
 [[ "$(mock_n)" == "$n0" ]] && ok "PSK: nenhum destes casos enviou" || ko "PSK: envio indevido"
 # 4) Erro de leitura (acesso negado/cancelado): copia com um `security` falso que sai com 51 -> 9.
@@ -1392,11 +1392,11 @@ mkdir -p $T/fakesec; print -r -- $'#!/bin/sh\nexit 51' > $T/fakesec/security; ch
 X4=$T/root/bin/vpn-psk-deny
 python3 -I -c 'import sys; s=open(sys.argv[1]).read(); o="readonly FCT_SECURITY_BIN=/usr/bin/security"; assert s.count(o)==1; open(sys.argv[2],"w").write(s.replace(o,"readonly FCT_SECURITY_BIN="+sys.argv[3]))' $VPN $X4 $T/fakesec/security; chmod +x $X4
 cfg "$FC$PK"
-RSOCK=$MOCK expect "PSK: leitura negada -> 9" 9 realx $X4 up -t 3; contains "PSK: mensagem de acesso" "nao consegui ler a PSK do Keychain"; contains "PSK: codigo" "codigo 51 do security"
+RSOCK=$MOCK expect "PSK: leitura negada -> 9" 9 realx $X4 up -t 3; contains "PSK: mensagem de acesso" "could not read the PSK from the Keychain"; contains "PSK: codigo" "security code 51"
 print -r -- $'#!/bin/sh\nexit 0' > $T/fakesec/security
-RSOCK=$MOCK expect "PSK: valor vazio -> 3" 3 realx $X4 up -t 3; contains "PSK: vazia" "a PSK no Keychain esta vazia"
+RSOCK=$MOCK expect "PSK: valor vazio -> 3" 3 realx $X4 up -t 3; contains "PSK: vazia" "the PSK in the Keychain is empty"
 print -r -- $'#!/bin/sh\nprintf "a\\tb"' > $T/fakesec/security
-RSOCK=$MOCK expect "PSK: caracter de controlo -> 3" 3 realx $X4 up -t 3; contains "PSK: controlo" "caracteres de controlo"
+RSOCK=$MOCK expect "PSK: caracter de controlo -> 3" 3 realx $X4 up -t 3; contains "PSK: controlo" "control characters"
 [[ "$(mock_n)" == "$n0" ]] && ok "PSK: erros de leitura nao enviaram" || ko "PSK: envio apos erro"
 # 5) O down nao le a PSK (o DISCONNECT nao a leva): com item em falta continua a enviar.
 cfg "$FC$PK"$'\nFORTICLIENT_PSK_ACCOUNT=nao-existe'; fake ifconfig_extra "$UTUN218"; scn action=close tunnel=down
@@ -1406,29 +1406,29 @@ reset_fake
 # 6) Dry-run: o Keychain nunca e lido (keychain inexistente nao faz falhar) e a PSK fica vazia.
 cfg "$FC"$'\nFORTICLIENT_PSK_FROM_KEYCHAIN=yes\nFORTICLIENT_PSK_SERVICE='"$KCS"$'\nFORTICLIENT_PSK_KEYCHAIN='"$T"$'/nao-existe.keychain-db'
 FCT_MANGLE="tee $T/pkt-psk-dry.bin" expect "PSK: dry-run nao le o Keychain -> 11" 11 $XS up
-contains "PSK: dry-run explica" "psk:        do Keychain no modo real (servico $KCS"
+contains "PSK: dry-run explica" "psk:        from the Keychain in real mode (service $KCS"
 python3 -I $PKTCHK $T/pkt-psk-dry.bin A >/dev/null 2>&1 && ok "PSK: dry-run com preshared_key vazio" || ko "PSK: dry-run pacote"
-cfg "$FC"; expect "PSK: dry-run sem PSK" 11 $VPN up; contains "PSK: diz que nao ha" "psk:        nenhuma (FORTICLIENT_PSK_FROM_KEYCHAIN=no)"
+cfg "$FC"; expect "PSK: dry-run sem PSK" 11 $VPN up; contains "PSK: diz que nao ha" "psk:        none (FORTICLIENT_PSK_FROM_KEYCHAIN=no)"
 # Omissao (sem a chave): PSK ligada, item vpn-cli-forticlient-psk/<vpnname>; o dry-run nao o le.
 cfg $'BACKEND=forticlient\nFORTICLIENT_VPNNAME=example-vpn\nFORTICLIENT_SERVER=vpn.example.com\nFORTICLIENT_XAUTH=no'
-expect "PSK: omissao em dry-run -> 11" 11 $VPN up; contains "PSK: omissao = Keychain, servico e conta" "psk:        do Keychain no modo real (servico vpn-cli-forticlient-psk, conta example-vpn)"
+expect "PSK: omissao em dry-run -> 11" 11 $VPN up; contains "PSK: omissao = Keychain, servico e conta" "psk:        from the Keychain in real mode (service vpn-cli-forticlient-psk, account example-vpn)"
 ( cfg_guard $'FORTICLIENT_MODE=real' ) >/dev/null; (( $? == 99 )) && ok "guarda dos testes: modo real com a PSK por omissao e recusado" || ko "guarda dos testes"
 ( cfg_guard $'FORTICLIENT_MODE=real\nFORTICLIENT_PSK_FROM_KEYCHAIN=no\nFORTICLIENT_PASS_FROM_KEYCHAIN=no' ) >/dev/null; (( $? == 0 )) && ok "guarda dos testes: PSK e password desligadas passam" || ko "guarda dos testes (no)"
 ( cfg_guard $'FORTICLIENT_MODE=real\nFORTICLIENT_PSK_FROM_KEYCHAIN=no' ) >/dev/null; (( $? == 99 )) && ok "guarda dos testes: password por omissao (login keychain) recusada" || ko "guarda dos testes (password)"
 # 7) Real sem PSK: aviso.
 reset_fake; cfg "$FC"$'\nFORTICLIENT_MODE=real'; scn action=close tunnel=up
-RSOCK=$MOCK expect "PSK: real sem PSK envia (0) com aviso" 0 realx $VPN up -t 3; contains "PSK: aviso" "sem PSK no CONNECT"
+RSOCK=$MOCK expect "PSK: real sem PSK envia (0) com aviso" 0 realx $VPN up -t 3; contains "PSK: aviso" "no PSK in the CONNECT"
 reset_fake
 # 8) Config e parse.
 cfg "$FC"$'\nFORTICLIENT_PSK_FROM_KEYCHAIN=talvez'; expect "PSK: valor invalido -> 3" 3 $VPN status
-cfg "$FC"$'\nFORTICLIENT_PSK=abc'; expect "PSK: a PSK no config continua recusada -> 3" 3 $VPN status; contains "PSK: aspeto de segredo" "chave com aspeto de segredo"
+cfg "$FC"$'\nFORTICLIENT_PSK=abc'; expect "PSK: a PSK no config continua recusada -> 3" 3 $VPN status; contains "PSK: aspeto de segredo" "key that looks like a secret"
 cfg "$FC"$'\nFORTICLIENT_PSK_VALUE=abc'; expect "PSK: outra chave PSK_* continua recusada -> 3" 3 $VPN status
 cfg "$FC"$'\nFORTICLIENT_PSK_SERVICE=a b'; expect "PSK: servico invalido -> 3" 3 $VPN status
 cfg "$FC"$'\nFORTICLIENT_PSK_KEYCHAIN=rel/kc'; expect "PSK: keychain relativo -> 3" 3 $VPN status
 cfg "$FC"$'\nFORTICLIENT_PSK_KEYCHAIN=/a/../kc'; expect "PSK: keychain com .. -> 3" 3 $VPN status
 cfg "$FC"
 OUT=$(print -rN -- "preshared_key=$TPSK" vpnname=x server=y | $H build --msgtype 1 | $H parse)
-contains "parse redige a PSK" '"preshared_key":"<REDIGIDO>"'; not_contains "parse sem a PSK" "$TPSK"
+contains "parse redige a PSK" '"preshared_key":"<REDACTED>"'; not_contains "parse sem a PSK" "$TPSK"
 print "== 0.13.0: password do utilizador do Keychain (EAP-MSCHAPv2), so contra o mock, keychain de TESTE"
 KCP=vpn-cli.test.password; TPASS='Pw[*]?(x|y)~#<>^$Senha!9\z'
 kc unlock-keychain -p "$KCPW" $KC \
@@ -1451,7 +1451,7 @@ python3 -I $PKTCHK $T/mock-rx.bin A --user $U --psk-file $T/psk.txt --password-f
   && ok "password: o mock recebeu password (0xd5) e PSK (0x160) de teste, user real, resto igual" || ko "password no pacote" "$(python3 -I $PKTCHK $T/mock-rx.bin A --user $U --psk-file $T/psk.txt --password-file $T/pass.txt 2>&1)"
 [[ "${(L)OUT}" != *"${(L)TPASS}"* && "${(L)OUT}" != *"${(L)TPSK}"* ]] && ok "password: fora do ecra (e a PSK tambem)" || ko "segredo no ecra" "$OUT"
 ! grep -qiF -- "$TPASS" $VPN_CLI_LOG && ! grep -qiF -- "$TPSK" $VPN_CLI_LOG && ok "password: fora do log (e a PSK tambem)" || ko "segredo no log"
-grep -q 'real: password do utilizador lida do Keychain' $VPN_CLI_LOG && grep -q 'real: PSK lida do Keychain' $VPN_CLI_LOG && ok "password: o log diz que os dois foram lidos (sem valores)" || ko "log das leituras"
+grep -q 'real: user password read from the Keychain' $VPN_CLI_LOG && grep -q 'real: PSK read from the Keychain' $VPN_CLI_LOG && ok "password: o log diz que os dois foram lidos (sem valores)" || ko "log das leituras"
 (( $(wc -l < $T/ps-pw.log) > 100 )) && ! grep -qF -- "$TPASS" $T/ps-pw.log && ok "password: ausente do argv de todos os processos (ps amostrado)" || ko "password no ps ou amostra vazia"
 [[ "$(mock_n)" == $(( n0 + 1 )) ]] && ok "password: um so envio" || ko "envios: $(( $(mock_n) - n0 ))"
 command rm -f $T/ps-pw.log $FAKE_DIR/ifconfig_extra $FAKE_DIR/route_iface
@@ -1468,21 +1468,21 @@ for c in 4 6 txt; do
   if [[ $c == txt ]]; then scn reply=$(rep 1 txt "EAP 691 for pw $TPASS / ${(U)TPASS}") tunnel=none
   else scn reply=$(ev 1),$(ev $c "EAP-MSCHAPv2 691: pw $TPASS (${(L)TPASS}) psk $TPSK") tunnel=none; fi
   OUT=$(realx env VPN_CLI_FCT_SOCKET=$MOCK $VPN up -t 5 2>&1)
-  [[ "${(L)OUT}" != *"${(L)TPASS}"* && "${(L)OUT}" != *"${(L)TPSK}"* && "$OUT" == *"<REDIGIDO>"* ]] && ok "password ecoada ($c): 0 ocorrencias no ecra" || ko "password ecoada no ecra ($c)" "$OUT"
+  [[ "${(L)OUT}" != *"${(L)TPASS}"* && "${(L)OUT}" != *"${(L)TPSK}"* && "$OUT" == *"<REDACTED>"* ]] && ok "password ecoada ($c): 0 ocorrencias no ecra" || ko "password ecoada no ecra ($c)" "$OUT"
   ! grep -qiF -- "$TPASS" $VPN_CLI_LOG && ! grep -qiF -- "$TPSK" $VPN_CLI_LOG && ok "password ecoada ($c): 0 ocorrencias no log" || ko "password ecoada no log ($c)"
 done
 # 3) Erros: nada enviado.
 reset_fake; n0=$(mock_n)
 cfg "$FC$PK$PW"$'\nFORTICLIENT_PASS_ACCOUNT=nao-existe'
 OUT=$(realx env VPN_CLI_FCT_SOCKET=$MOCK $VPN up -t 3 2>&1); rc=$?
-(( rc == 3 )) && [[ "$OUT" == *"password do utilizador nao encontrada no Keychain (servico \"$KCP\", conta \"nao-existe\""* && "$OUT" == *"security add-generic-password -s $KCP -a nao-existe -w"* ]] \
+(( rc == 3 )) && [[ "$OUT" == *"user password not found in the Keychain (service \"$KCP\", account \"nao-existe\""* && "$OUT" == *"security add-generic-password -s $KCP -a nao-existe -w"* ]] \
   && ok "password: item inexistente -> 3 com o comando para gravar" || ko "password item em falta (rc $rc)" "$OUT"
 cfg "$FC$PK$PW"$'\nFORTICLIENT_PASS_ACCOUNT=longa'
 OUT=$(realx env VPN_CLI_FCT_SOCKET=$MOCK $VPN up -t 3 2>&1); rc=$?
-(( rc == 3 )) && [[ "$OUT" == *"a password do utilizador no Keychain tem 129 bytes; o CONNECT aceita no maximo 128"* && "$OUT" != *qqqqqqqq* ]] && ok "password: 129 bytes -> 3 (char[129])" || ko "password longa (rc $rc)" "$OUT"
+(( rc == 3 )) && [[ "$OUT" == *"the user password in the Keychain has 129 bytes; the CONNECT accepts at most 128"* && "$OUT" != *qqqqqqqq* ]] && ok "password: 129 bytes -> 3 (char[129])" || ko "password longa (rc $rc)" "$OUT"
 cfg "$FC"$'\nFORTICLIENT_MODE=real\nFORTICLIENT_PASS_FROM_KEYCHAIN=yes\nFORTICLIENT_PASS_KEYCHAIN='"$T"$'/nao-existe.keychain-db'
 OUT=$(realx env VPN_CLI_FCT_SOCKET=$MOCK $VPN up -t 3 2>&1); rc=$?
-(( rc == 3 )) && [[ "$OUT" == *"o keychain FORTICLIENT_PASS_KEYCHAIN nao existe"* ]] && ok "password: keychain inexistente -> 3" || ko "password keychain (rc $rc)" "$OUT"
+(( rc == 3 )) && [[ "$OUT" == *"the keychain FORTICLIENT_PASS_KEYCHAIN does not exist"* ]] && ok "password: keychain inexistente -> 3" || ko "password keychain (rc $rc)" "$OUT"
 # A PSK valida mas a password em falta: nada enviado (os dois leem-se antes de montar).
 [[ "$(mock_n)" == "$n0" ]] && ok "password: nenhum erro enviou nada" || ko "password: envio indevido"
 X5=$T/root/bin/vpn-pw-deny
@@ -1490,13 +1490,13 @@ python3 -I -c 'import sys; s=open(sys.argv[1]).read(); o="readonly FCT_SECURITY_
 cfg "$FC"$'\nFORTICLIENT_MODE=real\nFORTICLIENT_PASS_FROM_KEYCHAIN=yes\nFORTICLIENT_PASS_KEYCHAIN='"$KC"
 print -r -- $'#!/bin/sh\nexit 51' > $T/fakesec/security
 OUT=$(realx env VPN_CLI_FCT_SOCKET=$MOCK $X5 up -t 3 2>&1); rc=$?
-(( rc == 9 )) && [[ "$OUT" == *"nao consegui ler a password do utilizador do Keychain"* ]] && ok "password: acesso negado -> 9" || ko "password negada (rc $rc)" "$OUT"
+(( rc == 9 )) && [[ "$OUT" == *"could not read the user password from the Keychain"* ]] && ok "password: acesso negado -> 9" || ko "password negada (rc $rc)" "$OUT"
 print -r -- $'#!/bin/sh\nexit 0' > $T/fakesec/security
 OUT=$(realx env VPN_CLI_FCT_SOCKET=$MOCK $X5 up -t 3 2>&1); rc=$?
-(( rc == 3 )) && [[ "$OUT" == *"a password do utilizador no Keychain esta vazia"* ]] && ok "password: vazia -> 3" || ko "password vazia (rc $rc)" "$OUT"
+(( rc == 3 )) && [[ "$OUT" == *"the user password in the Keychain is empty"* ]] && ok "password: vazia -> 3" || ko "password vazia (rc $rc)" "$OUT"
 print -r -- $'#!/bin/sh\nprintf "a\\nb"' > $T/fakesec/security
 OUT=$(realx env VPN_CLI_FCT_SOCKET=$MOCK $X5 up -t 3 2>&1); rc=$?
-(( rc == 3 )) && [[ "$OUT" == *"caracteres de controlo"* ]] && ok "password: caracter de controlo -> 3" || ko "password controlo (rc $rc)" "$OUT"
+(( rc == 3 )) && [[ "$OUT" == *"control characters"* ]] && ok "password: caracter de controlo -> 3" || ko "password controlo (rc $rc)" "$OUT"
 [[ "$(mock_n)" == "$n0" ]] && ok "password: erros de leitura nao enviaram" || ko "password: envio apos erro"
 # 4) Limite: 128 bytes passa e chega inteiro ao 0xd5.
 reset_fake; cfg "$FC$PK$PW"$'\nFORTICLIENT_PASS_ACCOUNT=limite'; scn action=close tunnel=up
@@ -1513,12 +1513,12 @@ command rm -f $FAKE_DIR/ifconfig_extra $FAKE_DIR/route_iface
 # 6) PASS=no com opcao A: marcador e aviso 691.
 reset_fake; cfg "$FC$PK"; scn action=close tunnel=up
 OUT=$(realx env VPN_CLI_FCT_SOCKET=$MOCK $VPN up -t 3 2>&1)
-[[ "$OUT" == *"password do utilizador = marcador"* ]] && python3 -I $PKTCHK $T/mock-rx.bin A --user $U --psk-file $T/psk.txt >/dev/null 2>&1 && ok "password: desligada -> marcador x e aviso 691" || ko "password desligada" "$OUT"
+[[ "$OUT" == *"user password = placeholder"* ]] && python3 -I $PKTCHK $T/mock-rx.bin A --user $U --psk-file $T/psk.txt >/dev/null 2>&1 && ok "password: desligada -> marcador x e aviso 691" || ko "password desligada" "$OUT"
 command rm -f $FAKE_DIR/ifconfig_extra $FAKE_DIR/route_iface
 # 7) Dry-run: o Keychain da password nao e lido; a omissao e mostrada; config.
 cfg $'BACKEND=forticlient\nFORTICLIENT_VPNNAME=example-vpn\nFORTICLIENT_SERVER=vpn.example.com\nFORTICLIENT_USER=utilizador.teste@example.com\nFORTICLIENT_PASS_KEYCHAIN='"$T"$'/nao-existe.keychain-db'
 expect "password: dry-run nao le o Keychain -> 11" 11 $VPN up
-contains "password: omissao = Keychain, servico e conta" "password:   do Keychain no modo real (servico vpn-cli-forticlient-password, conta example-vpn"
+contains "password: omissao = Keychain, servico e conta" "password:   from the Keychain in real mode (service vpn-cli-forticlient-password, account example-vpn"
 cfg "$FC"$'\nFORTICLIENT_PASS_FROM_KEYCHAIN=talvez'; expect "password: valor invalido -> 3" 3 $VPN status
 cfg "$FC"$'\nFORTICLIENT_PASS_SERVICE=a b'; expect "password: servico invalido -> 3" 3 $VPN status
 cfg "$FC"$'\nFORTICLIENT_PASS_KEYCHAIN=rel/kc'; expect "password: keychain relativo -> 3" 3 $VPN status
@@ -1613,7 +1613,7 @@ print -rn -- "$TSID" > $T/saml-id; print -rn -- "$TSU" > $T/saml-user; print ok 
 python3 -I $T/samlmock.py $SP $T http & SAMLPID=$!
 python3 -I $T/samlmock.py $SPS $T https & SAMLSPID=$!
 # "Browser" falso: segue o URL do login (pedido ao favicon do listener primeiro, como
-# um browser real), em segundo plano, com o atraso de $T/browser-delay; modos none
+# um browser real), in the background, com o atraso de $T/browser-delay; modos none
 # (nada) e fail. Confia so na CA de teste.
 print -r -- '#!/bin/sh
 T='"$T"'
@@ -1651,16 +1651,16 @@ python3 -I $PKTCHK $T/mock-rx.bin A --user "$(suid)" --psk-file $T/psk.txt --pas
   || ko "SSO no pacote" "$(python3 -I $PKTCHK $T/mock-rx.bin A --user "$(suid)" --psk-file $T/psk.txt --password-file $T/tok.txt 2>&1)"
 grep -qF 'history.replaceState(null,"","/")' $T/last-page.html && ! grep -qF -- "$TTOK" $T/last-page.html && ok "0.14.7: a pagina final limpa o endereco e nao repete o tokenid" || ko "pagina final" "$(cat $T/last-page.html)"
 ! grep -qaiF -- "$TSU" $T/mock-rx.bin && ! grep -qai 'sso.utilizador' $T/mock-rx.bin && ok "SSO: o username devolvido pelo SSO NAO vai no pacote (so informativo)" || ko "SSO: username do SSO no pacote"
-grep -q 'real: SSO: user do EAP = fctUID, o mesmo do saml_login (origem: UUID de hardware; valor nunca registado); o username do SSO nao vai no pacote' $VPN_CLI_LOG && ok "SSO: o log diz a origem do user do EAP" || ko "SSO: log do user" "$(cat $VPN_CLI_LOG)"
+grep -q 'real: SSO: EAP user = fctUID.*source: hardware UUID; value never logged' $VPN_CLI_LOG && ok "SSO: o log diz a origem do user do EAP" || ko "SSO: log do user" "$(cat $VPN_CLI_LOG)"
 [[ "$(<$T/saml-req.log)" == $'POST /saml_login?\nGET /saml' ]] && ok "SSO: redirect ?tokenid=&username= (formato real) usado direto: POST /saml_login?, /saml no browser, SEM auth_id" || ko "SSO: pedidos ao gateway" "$(cat $T/saml-req.log)"
 [[ "$(cat $T/browser.log)" == "http://127.0.0.1:$SP/saml?53abdef128473e22" ]] && ok "SSO: o browser abre o window.location do saml_login" || ko "SSO: URL do browser" "$(cat $T/browser.log)"
 rp=$(<$T/saml-rport); pl=("${(@f)$(<$T/saml-post.log)}")
 [[ "${pl[1]}" =~ "^REDIRECT_PORT=$rp&UID=$HWU$" && $rp == <1024-65535> && "${pl[2]}" == application/x-www-form-urlencoded && "${pl[3]}" == Mozilla/5.0* ]] \
   && ok "SSO: POST urlencoded com REDIRECT_PORT=$rp (porta livre) e UID = UUID de hardware (sem tracos, maiusculas), UA de browser" || ko "SSO: corpo do POST" "$(cat $T/saml-post.log)"
 [[ "${(L)OUT}" != *"${(L)TTOK}"* && "${(L)OUT}" != *"${(L)TSU}"* && "${(L)OUT}" != *sso.utilizador* && "$OUT" != *"$TSID"* ]] && ok "SSO: tokenid, id e username fora do ecra" || ko "SSO: segredo no ecra" "$OUT"
-[[ "$OUT" == *"SSO: a pedir o login a http://127.0.0.1:$SP e a abrir o browser"* && "$OUT" == *"redirect em 127.0.0.1 (porta livre)"* ]] && ok "SSO: o ecra diz o que vai acontecer" || ko "SSO: mensagem do browser" "$OUT"
+[[ "$OUT" == *"SSO: requesting the login at http://127.0.0.1:$SP and opening the browser"* && "$OUT" == *"redirect at 127.0.0.1 (free port)"* ]] && ok "SSO: o ecra diz o que vai acontecer" || ko "SSO: mensagem do browser" "$OUT"
 ! grep -qiF -- "$TTOK" $VPN_CLI_LOG && ! grep -qiF -- "$TSU" $VPN_CLI_LOG && ! grep -qF -- "$TSID" $VPN_CLI_LOG && ok "SSO: tokenid, id e username fora do log" || ko "SSO: segredo no log"
-grep -q 'real: SSO concluido em .*tokenid recebido (nunca registado); username devolvido pelo SSO' $VPN_CLI_LOG && ok "SSO: o log regista o SSO sem valores" || ko "SSO: log" "$(cat $VPN_CLI_LOG)"
+grep -q 'real: SSO completed in .*tokenid received (never logged); username returned by the SSO' $VPN_CLI_LOG && ok "SSO: o log regista o SSO sem valores" || ko "SSO: log" "$(cat $VPN_CLI_LOG)"
 (( $(wc -l < $T/ps-sso.log) > 100 )) && ! grep -qF -- "$TTOK" $T/ps-sso.log && ! grep -qF -- "$TSID" $T/ps-sso.log && ! grep -qF -- "${TSID//+/%2B}" $T/ps-sso.log \
   && ok "SSO: tokenid e id ausentes do argv de todos os processos (ps amostrado)" || ko "SSO: segredo no ps ou amostra vazia ($(wc -l < $T/ps-sso.log) linhas)" "$(grep -F -e "$TTOK" -e "${TSID//+/%2B}" -e "$TSID" $T/ps-sso.log | sort -u | cut -c1-300)"
 UID1=$(suid)
@@ -1702,7 +1702,7 @@ command rm -f $FAKE_DIR/ifconfig_extra $FAKE_DIR/route_iface
 #    desligado); com FORTICLIENT_SAML_CA_FILE (a CA de teste) -> fluxo completo.
 reset_fake; cfg "$FC$PK$SS"; sso_mode ok; : > $T/browser.log; n0=$(mock_n)
 OUT=$(realx $SSOENVS $VPN up -t 3 2>&1); rc=$?
-(( rc == 8 )) && [[ "$OUT" == *"SSO: o gateway nao respondeu ao saml_login (certificado TLS do gateway nao validou"* && "$OUT" == *FORTICLIENT_SAML_CA_FILE* && ! -s $T/browser.log ]] \
+(( rc == 8 )) && [[ "$OUT" == *"SSO: the gateway did not respond to saml_login (gateway TLS certificate did not validate"* && "$OUT" == *FORTICLIENT_SAML_CA_FILE* && ! -s $T/browser.log ]] \
   && ok "SSO: TLS nao validado -> 8, browser nao aberto, sugere FORTICLIENT_SAML_CA_FILE" || ko "SSO: TLS sem ancora (rc $rc)" "$OUT"
 [[ "$(mock_n)" == "$n0" ]] && ok "SSO: TLS falhado nao enviou nada" || ko "SSO: envio apos TLS falhado"
 reset_fake; cfg "$FC$PK$SS"$'\nFORTICLIENT_SAML_CA_FILE='"$T"/ca.pem; sso_mode ok; scn action=close tunnel=up
@@ -1712,14 +1712,14 @@ OUT=$(realx $SSOENVS $VPN up -q -t 3 2>&1); rc=$?
 command rm -f $FAKE_DIR/ifconfig_extra $FAKE_DIR/route_iface
 cfg "$FC$PK$SS"$'\nFORTICLIENT_SAML_CA_FILE='"$T"/nao-existe.pem
 OUT=$(realx $SSOENVS $VPN up -t 3 2>&1); rc=$?
-(( rc == 3 )) && [[ "$OUT" == *"FORTICLIENT_SAML_CA_FILE nao existe"* ]] && ok "SSO: CA_FILE inexistente -> 3" || ko "SSO: CA_FILE inexistente (rc $rc)" "$OUT"
+(( rc == 3 )) && [[ "$OUT" == *"FORTICLIENT_SAML_CA_FILE does not exist"* ]] && ok "SSO: CA_FILE inexistente -> 3" || ko "SSO: CA_FILE inexistente (rc $rc)" "$OUT"
 # 3) Eco do tokenid/username pelo servidor (razao 4 e texto) -> 0 ocorrencias.
 for c in 4 txt; do
   reset_fake; cfg "$FC$PK$SS"; : > $VPN_CLI_LOG; sso_mode ok
   if [[ $c == txt ]]; then scn reply=$(rep 1 txt "EAP 691 token ${(U)TTOK} user $TSU") tunnel=none
   else scn reply=$(ev 1),$(ev 4 "EAP-MSCHAPv2 691: tokenid $TTOK (${(L)TTOK}) user ${(U)TSU}") tunnel=none; fi
   OUT=$(realx $SSOENV $VPN up -t 5 2>&1)
-  [[ "${(L)OUT}" != *"${(L)TTOK}"* && "${(L)OUT}" != *sso.utilizador* && "$OUT" == *"<REDIGIDO>"* ]] && ok "SSO: tokenid/username ecoados ($c) -> 0 no ecra" || ko "SSO: eco no ecra ($c)" "$OUT"
+  [[ "${(L)OUT}" != *"${(L)TTOK}"* && "${(L)OUT}" != *sso.utilizador* && "$OUT" == *"<REDACTED>"* ]] && ok "SSO: tokenid/username ecoados ($c) -> 0 no ecra" || ko "SSO: eco no ecra ($c)" "$OUT"
   ! grep -qiF -- "$TTOK" $VPN_CLI_LOG && ! grep -qi 'sso.utilizador' $VPN_CLI_LOG && ok "SSO: tokenid/username ecoados ($c) -> 0 no log" || ko "SSO: eco no log ($c)"
 done
 # 4) 0.14.4 (sec. 31): o user do EAP e o UID do POST, nunca o username do SSO nem o
@@ -1753,16 +1753,16 @@ for rd in direct id; do
     || ko "SSO ($rd): FORTICLIENT_FCTUID no pacote (rc $rc)" "$OUT$(python3 -I $PKTCHK $T/mock-rx.bin A --user "$TFU" --psk-file $T/psk.txt --password-file $T/tok.txt 2>&1)"
   [[ "${(L)OUT}" != *"${(L)TFU}"* && "${(L)OUT}" != *"${(L)TTOK}"* ]] && ! grep -qiF -- "$TFU" $VPN_CLI_LOG && ! grep -qiF -- "$TTOK" $VPN_CLI_LOG \
     && ok "SSO ($rd): FORTICLIENT_FCTUID e tokenid fora do ecra e do log" || ko "SSO ($rd): fuga do FORTICLIENT_FCTUID" "$OUT"
-  grep -q 'real: SSO: user do EAP = fctUID, o mesmo do saml_login (origem: FORTICLIENT_FCTUID; valor nunca registado); o username do SSO nao vai no pacote' $VPN_CLI_LOG && ok "SSO ($rd): o log diz a origem do user sem o valor" || ko "SSO ($rd): log com FORTICLIENT_FCTUID" "$(cat $VPN_CLI_LOG)"
+  grep -q 'real: SSO: EAP user = fctUID.*source: FORTICLIENT_FCTUID; value never logged' $VPN_CLI_LOG && ok "SSO ($rd): o log diz a origem do user sem o valor" || ko "SSO ($rd): log com FORTICLIENT_FCTUID" "$(cat $VPN_CLI_LOG)"
   command rm -f $FAKE_DIR/ifconfig_extra $FAKE_DIR/route_iface
 done
 sso_redir direct
 cfg "$FC$SS"$'\nFORTICLIENT_FCTUID='"$TFU"; OUT=$($VPN config 2>&1)
-[[ "$OUT" == *"FORTICLIENT_FCTUID=<REDIGIDO>"* && "${(L)OUT}" != *"${(L)TFU}"* ]] && ok "SSO: config mostra FORTICLIENT_FCTUID=<REDIGIDO>" || ko "SSO: config sem redacao" "$OUT"
+[[ "$OUT" == *"FORTICLIENT_FCTUID=<REDACTED>"* && "${(L)OUT}" != *"${(L)TFU}"* ]] && ok "SSO: config mostra FORTICLIENT_FCTUID=<REDACTED>" || ko "SSO: config sem redacao" "$OUT"
 OUT=$($VPN up 2>&1); rc=$?
-(( rc == 11 )) && [[ "$OUT" == *"sso user:   user do EAP = fctUID, o mesmo do saml_login (origem: FORTICLIENT_FCTUID; aqui o marcador); o username"* && "$OUT" != *"$TFU"* && "${(L)OUT}" != *"${(L)TTOK}"* ]] && ok "SSO: dry-run diz que o user vem do FORTICLIENT_FCTUID, redigido, sem tokenid" || ko "SSO: dry-run com FORTICLIENT_FCTUID (rc $rc)" "$OUT"
+(( rc == 11 )) && [[ "$OUT" == *"sso user:   EAP user = fctUID, the same as saml_login's (source: FORTICLIENT_FCTUID; here the placeholder); the SSO username"* && "$OUT" != *"$TFU"* && "${(L)OUT}" != *"${(L)TTOK}"* ]] && ok "SSO: dry-run diz que o user vem do FORTICLIENT_FCTUID, redigido, sem tokenid" || ko "SSO: dry-run com FORTICLIENT_FCTUID (rc $rc)" "$OUT"
 cfg "$FC$PK$SS"$'\nFORTICLIENT_FCTUID=a"b'; OUT=$($VPN status 2>&1); rc=$?
-(( rc == 3 )) && [[ "$OUT" == *"FORTICLIENT_FCTUID invalido"* && "$OUT" != *'a"b'* ]] && ok "SSO: FORTICLIENT_FCTUID invalido -> 3 sem eco" || ko "SSO: FCTUID invalido (rc $rc)" "$OUT"
+(( rc == 3 )) && [[ "$OUT" == *"invalid FORTICLIENT_FCTUID"* && "$OUT" != *'a"b'* ]] && ok "SSO: invalid FORTICLIENT_FCTUID -> 3 sem eco" || ko "SSO: FCTUID invalido (rc $rc)" "$OUT"
 cfg "$FC$PK$SS"$'\nFORTICLIENT_FCTUID='"$(printf 'f%.0s' {1..64})"; expect "SSO: FORTICLIENT_FCTUID com 64 caracteres -> 3" 3 $VPN status
 cfg "$FC$PK$SS"$'\nFORTICLIENT_FCTUID='"$(printf 'f%.0s' {1..63})"; expect "SSO: FORTICLIENT_FCTUID com 63 caracteres aceite" 4 $VPN status -q
 cfg "$FC"$'\nFORTICLIENT_FCTUID=x'; expect "SSO: FORTICLIENT_FCTUID curto -> 3" 3 $VPN status
@@ -1770,7 +1770,7 @@ cfg "$FC"$'\nFORTICLIENT_FCTUID=x'; expect "SSO: FORTICLIENT_FCTUID curto -> 3" 
 for v in x 'a"b' Obsoleto-Valor-0123456789; do
   reset_fake; cfg "$FC$PK$SS"$'\nFORTICLIENT_SAML_UID='"$v"; scn action=close tunnel=up
   OUT=$(realx $SSOENV $VPN up -t 3 2>&1); rc=$?
-  (( rc == 0 )) && [[ "$(suid)" == "$HWU" && "$OUT" == *"chaves obsoletas ignoradas no config: FORTICLIENT_SAML_UID"* ]] && { [[ $v == x ]] || [[ "$OUT" != *"$v"* ]] } \
+  (( rc == 0 )) && [[ "$(suid)" == "$HWU" && "$OUT" == *"obsolete keys ignored in the config: FORTICLIENT_SAML_UID"* ]] && { [[ $v == x ]] || [[ "$OUT" != *"$v"* ]] } \
     && python3 -I $PKTCHK $T/mock-rx.bin A --user $HWU --psk-file $T/psk.txt --password-file $T/tok.txt >/dev/null 2>&1 \
     && ok "SSO: FORTICLIENT_SAML_UID obsoleta (${#v} car.) ignorada com aviso -> 0, fctUID no 0x94" || ko "SSO: SAML_UID obsoleta (rc $rc)" "$OUT"
   command rm -f $FAKE_DIR/ifconfig_extra $FAKE_DIR/route_iface
@@ -1782,7 +1782,7 @@ fuid() { # nome origem esperado
   reset_fake; cfg "$FC$PK$SS"; : > $VPN_CLI_LOG; scn action=close tunnel=up
   OUT=$(realx $SSOENV $VPN up -t 3 2>&1); rc=$?
   (( rc == 0 )) && [[ "$(suid)" == "$3" ]] && python3 -I $PKTCHK $T/mock-rx.bin A --user "$3" --psk-file $T/psk.txt --password-file $T/tok.txt >/dev/null 2>&1 \
-    && grep -qF "(origem: $2; valor nunca registado)" $VPN_CLI_LOG && ! grep -qiF -- "$3" $VPN_CLI_LOG && [[ "${(L)OUT}" != *"${(L)3}"* ]] \
+    && grep -qF "(source: $2; value never logged)" $VPN_CLI_LOG && ! grep -qiF -- "$3" $VPN_CLI_LOG && [[ "${(L)OUT}" != *"${(L)3}"* ]] \
     && ok "fctUID: $1" || ko "fctUID: $1 (rc $rc, POST $(suid))" "$OUT"
   command rm -f $FAKE_DIR/ifconfig_extra $FAKE_DIR/route_iface
 }
@@ -1796,65 +1796,65 @@ chmod 600 $T/ems_id.conf
 # Como a GUI: 8 bytes ou menos no ficheiro escolhido -> UUID (nao o outro ficheiro).
 for v in '' 'Curto-9'; do
   print -r -- "$v" > $T/ems_id.conf
-  fuid "ems_id.conf com $(( ${#v} + 1 )) bytes -> UUID de hardware" "UUID de hardware" $HWU
+  fuid "ems_id.conf com $(( ${#v} + 1 )) bytes -> UUID de hardware" "hardware UUID" $HWU
 done
 print -r -- 'Curto-99' > $T/ems_id.conf; fuid "ems_id.conf com 9 bytes -> usado" ems_id.conf Curto99
 for v in 'tem espacos no meio 0123456789' "$(printf 'z%.0s' {1..64})"; do
   print -r -- "$v" > $T/ems_id.conf; reset_fake; cfg "$FC$PK$SS"; : > $T/saml-req.log; n0=$(mock_n)
   OUT=$(realx $SSOENV $VPN up -t 3 2>&1); rc=$?
-  (( rc == 3 )) && [[ "$OUT" == *"o id de maquina em $T/ems_id.conf e invalido"* && ! -s $T/saml-req.log && "$(mock_n)" == "$n0" ]] && { [[ -z "$v" ]] || [[ "$OUT" != *"$v"* ]] } \
+  (( rc == 3 )) && [[ "$OUT" == *"the machine id in $T/ems_id.conf is invalid"* && ! -s $T/saml-req.log && "$(mock_n)" == "$n0" ]] && { [[ -z "$v" ]] || [[ "$OUT" != *"$v"* ]] } \
     && ok "fctUID: ems_id.conf invalido (${#v} car.) -> 3 sem eco, sem login nem envio" || ko "fctUID: ems_id.conf invalido (rc $rc)" "$OUT"
 done
 command rm -f $T/ems_id.conf $CMI
 reset_fake; print -r -- '"IOPlatformUUID" = "curto"' > $FAKE_DIR/ioreg; cfg "$FC$PK$SS"; : > $T/saml-req.log; n0=$(mock_n)
 OUT=$(realx $SSOENV $VPN up -t 3 2>&1); rc=$?
-(( rc == 1 )) && [[ "$OUT" == *"nao consegui ler o UUID de hardware"* && ! -s $T/saml-req.log && "$(mock_n)" == "$n0" ]] && ok "fctUID: ioreg sem UUID -> 1, sem login nem envio" || ko "fctUID: ioreg sem UUID (rc $rc)" "$OUT"
+(( rc == 1 )) && [[ "$OUT" == *"could not read the Mac hardware UUID"* && ! -s $T/saml-req.log && "$(mock_n)" == "$n0" ]] && ok "fctUID: ioreg sem UUID -> 1, sem login nem envio" || ko "fctUID: ioreg sem UUID (rc $rc)" "$OUT"
 reset_fake
 # Dry-run: o user (0x94) do pacote nunca vai vazio.
 cfg "$FC"$'\nFORTICLIENT_AUTH=saml'; OUT=$($VPN up 2>&1); rc=$?
-(( rc == 11 )) && [[ "$OUT" == *'"user":"<REDIGIDO>"'* ]] && ok "SSO: dry-run com user (0x94) nao vazio (marcador)" || ko "SSO: dry-run com user vazio (rc $rc)" "$OUT"
+(( rc == 11 )) && [[ "$OUT" == *'"user":"<REDACTED>"'* ]] && ok "SSO: dry-run com user (0x94) nao vazio (marcador)" || ko "SSO: dry-run com user vazio (rc $rc)" "$OUT"
 for i in '' 'a b' "$(printf 'u%.0s' {1..65})"; do
   print -rn -- "$i" | $H saml --port 0 --timeout 1 --base http://127.0.0.1:1 >/dev/null 2>&1; (( $? == 2 )) && ok "fct-msg saml: UID invalido no stdin (${#i} car.) -> 2" || ko "fct-msg saml: UID invalido aceite (${#i} car.)"
 done
 # 0.14.2: redirect direto invalido ou sem tokenid nem id -> 8, nada enviado.
 n0=$(mock_n)
-for m in direct-long:"o tokenid do redirect tem 129 bytes" direct-ctrl:"o tokenid do redirect tem 3 bytes ou caracteres invalidos" direct-baduser:"o username do redirect e invalido" empty:"o redirect do gateway nao trouxe tokenid nem id"; do
+for m in direct-long:"the redirect tokenid has 129 bytes" direct-ctrl:"the redirect tokenid has 3 bytes or invalid characters" direct-baduser:"the redirect username is invalid" empty:"the gateway redirect brought no tokenid or id"; do
   cfg "$FC$PK$SS"; sso_redir ${m%%:*}
   OUT=$(realx $SSOENV $VPN up -t 3 2>&1); rc=$?
-  (( rc == 8 )) && [[ "$OUT" == *"SSO: ${m#*:}"* && "$OUT" == *"nada enviado"* ]] && ok "SSO: redirect ${m%%:*} -> 8" || ko "SSO: redirect ${m%%:*} (rc $rc)" "$OUT"
+  (( rc == 8 )) && [[ "$OUT" == *"SSO: ${m#*:}"* && "$OUT" == *"nothing sent"* ]] && ok "SSO: redirect ${m%%:*} -> 8" || ko "SSO: redirect ${m%%:*} (rc $rc)" "$OUT"
 done
 [[ "$(mock_n)" == "$n0" ]] && ok "SSO: redirects invalidos nao enviaram nada" || ko "SSO: envio apos redirect invalido"
 sso_redir direct
 # 5) Erros do saml_login (o browser nao chega a abrir) e do auth_id -> 8, nada enviado.
-for m in start500:"o gateway respondeu HTTP 500 ao saml_login" startbad:"a resposta do saml_login nao tem um window.location" startevil:"a resposta do saml_login nao tem um window.location" startpath:"a resposta do saml_login nao tem um window.location"; do
+for m in start500:"the gateway responded HTTP 500 to saml_login" startbad:"the saml_login response has no window.location" startevil:"the saml_login response has no window.location" startpath:"the saml_login response has no window.location"; do
   cfg "$FC$PK$SS"; sso_mode ${m%%:*}; : > $T/browser.log
   OUT=$(realx $SSOENV $VPN up -t 3 2>&1); rc=$?
-  (( rc == 8 )) && [[ "$OUT" == *"SSO: ${m#*:}"* && "$OUT" == *"nada enviado"* && ! -s $T/browser.log ]] && ok "SSO: ${m%%:*} -> 8, browser nao aberto" || ko "SSO: ${m%%:*} (rc $rc)" "$OUT"
+  (( rc == 8 )) && [[ "$OUT" == *"SSO: ${m#*:}"* && "$OUT" == *"nothing sent"* && ! -s $T/browser.log ]] && ok "SSO: ${m%%:*} -> 8, browser nao aberto" || ko "SSO: ${m%%:*} (rc $rc)" "$OUT"
 done
 sso_redir id
-for m in notoken:"a resposta do auth_id nao tem tokenid" http500:"o gateway respondeu HTTP 500 ao auth_id" long:"o tokenid tem 129 bytes" ctrl:"o tokenid tem 3 bytes ou caracteres invalidos" slow:"o gateway nao respondeu ao auth_id" drop:"o gateway nao respondeu ao auth_id" redirect:"o gateway respondeu HTTP 302 ao auth_id"; do
+for m in notoken:"the auth_id response has no tokenid" http500:"the gateway responded HTTP 500 to auth_id" long:"the tokenid has 129 bytes" ctrl:"the tokenid has 3 bytes or invalid characters" slow:"the gateway did not respond to auth_id" drop:"the gateway did not respond to auth_id" redirect:"the gateway responded HTTP 302 to auth_id"; do
   cfg "$FC$PK$SS"; sso_mode ${m%%:*}
   OUT=$(realx $SSOENV $VPN up -t 3 2>&1); rc=$?
-  (( rc == 8 )) && [[ "$OUT" == *"SSO: ${m#*:}"* && "$OUT" == *"nada enviado"* && "$OUT" != *"$TSID"* ]] && ok "SSO: ${m%%:*} -> 8 com mensagem clara" || ko "SSO: ${m%%:*} (rc $rc)" "$OUT"
+  (( rc == 8 )) && [[ "$OUT" == *"SSO: ${m#*:}"* && "$OUT" == *"nothing sent"* && "$OUT" != *"$TSID"* ]] && ok "SSO: ${m%%:*} -> 8 com mensagem clara" || ko "SSO: ${m%%:*} (rc $rc)" "$OUT"
 done
 sso_mode ok; sso_redir direct
 OUT=$(realx env VPN_CLI_FCT_SOCKET=$MOCK VPN_CLI_SAML_BASE=http://127.0.0.1:1 VPN_CLI_SAML_OPEN=$T/fakebrowser $VPN up -t 3 2>&1); rc=$?
-(( rc == 8 )) && [[ "$OUT" == *"SSO: o gateway nao respondeu ao saml_login"* ]] && ok "SSO: gateway em baixo -> 8" || ko "SSO: gateway em baixo (rc $rc)" "$OUT"
+(( rc == 8 )) && [[ "$OUT" == *"SSO: the gateway did not respond to saml_login"* ]] && ok "SSO: gateway em baixo -> 8" || ko "SSO: gateway em baixo (rc $rc)" "$OUT"
 # 6) Browser: sem redirect no tempo -> 5; o browser nao abre -> 8; porta fixa ocupada -> 7.
 print none > $T/browser-mode; cfg "$FC$PK$SS"; s0=$SECONDS
 OUT=$(realx $SSOENV $VPN up -t 3 2>&1); rc=$?
-(( rc == 5 )) && [[ "$OUT" == *"SSO: sem redirect do browser para 127.0.0.1:"*" dentro do tempo"* ]] && (( SECONDS - s0 >= 9 && SECONDS - s0 <= 16 )) \
+(( rc == 5 )) && [[ "$OUT" == *"SSO: no browser redirect to 127.0.0.1:"*" in time"* ]] && (( SECONDS - s0 >= 9 && SECONDS - s0 <= 16 )) \
   && ok "SSO: sem login no browser em FORTICLIENT_SAML_TIMEOUT -> 5 ($(( SECONDS - s0 ))s)" || ko "SSO: timeout do browser (rc $rc, $(( SECONDS - s0 ))s)" "$OUT"
 print fail > $T/browser-mode
 OUT=$(realx $SSOENV $VPN up -t 3 2>&1); rc=$?
-(( rc == 8 )) && [[ "$OUT" == *"SSO: nao consegui abrir o browser"* ]] && ok "SSO: browser nao abre -> 8" || ko "SSO: browser falha (rc $rc)" "$OUT"
+(( rc == 8 )) && [[ "$OUT" == *"SSO: could not open the browser"* ]] && ok "SSO: browser nao abre -> 8" || ko "SSO: browser falha (rc $rc)" "$OUT"
 print follow > $T/browser-mode; : > $T/browser.log; : > $T/saml-req.log
 python3 -I -c 'import socket,sys,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1",int(sys.argv[1]))); s.listen(1); time.sleep(15)' $SR & BUSY=$!
 sleep 0.5
 cfg "$FC$PK$SS"$'\nFORTICLIENT_SAML_REDIRECT_PORT='"$SR"
 OUT=$(realx $SSOENV $VPN up -t 3 2>&1); rc=$?
 kill $BUSY 2>/dev/null; wait $BUSY 2>/dev/null
-(( rc == 7 )) && [[ "$OUT" == *"SSO: a porta 127.0.0.1:$SR ja esta em uso"* && ! -s $T/browser.log && ! -s $T/saml-req.log ]] && ok "SSO: porta de redirect fixa ocupada -> 7 (sem POST nem browser)" || ko "SSO: porta ocupada (rc $rc)" "$OUT"
+(( rc == 7 )) && [[ "$OUT" == *"SSO: port 127.0.0.1:$SR is already in use"* && ! -s $T/browser.log && ! -s $T/saml-req.log ]] && ok "SSO: porta de redirect fixa ocupada -> 7 (sem POST nem browser)" || ko "SSO: porta ocupada (rc $rc)" "$OUT"
 [[ "$(mock_n)" == "$n0" ]] && ok "SSO: nenhum erro enviou nada ao fctctld" || ko "SSO: envio indevido apos erro"
 # 7) O tempo do login no browser nao conta no CONNECT_TIMEOUT do up.
 reset_fake; cfg "$FC$PK$SS"; sso_mode ok; print 4 > $T/browser-delay
@@ -1867,23 +1867,23 @@ bg() { : > $T/browser-args.log; : > $T/browser.log; : > $VPN_CLI_LOG; reset_fake
   scn action=close tunnel=down; realx $SSOENV $VPN down -q >/dev/null 2>&1; BA=("${(@f)$(<$T/browser-args.log)}"); }
 LOGIN="http://127.0.0.1:$SP/saml?53abdef128473e22"
 print 0.3 > $T/browser-delay; cfg "$FC$PK$SS"; bg
-(( rc == 0 && $#BA == 1 )) && [[ "$BA[1]" == "-g $LOGIN" && "$OUT" == *"em segundo plano"* && "$OUT" != *"e preciso fazer login"* ]] && ok "discreto: login silencioso, so 'open -g'" || ko "discreto (rc $rc)" "$BA / $OUT"
-grep -q 'SSO concluido.*browser: segundo plano' $VPN_CLI_LOG && ok "discreto: o log diz segundo plano" || ko "log discreto" "$(grep SSO $VPN_CLI_LOG)"
+(( rc == 0 && $#BA == 1 )) && [[ "$BA[1]" == "-g $LOGIN" && "$OUT" == *"in the background"* && "$OUT" != *"a login is required"* ]] && ok "discreto: login silencioso, so 'open -g'" || ko "discreto (rc $rc)" "$BA / $OUT"
+grep -q 'SSO completed.*browser: background' $VPN_CLI_LOG && ok "discreto: o log diz segundo plano" || ko "log discreto" "$(grep SSO $VPN_CLI_LOG)"
 print 7 > $T/browser-delay; bg -q
-(( rc == 0 && $#BA == 2 )) && [[ "$BA[1]" == "-g $LOGIN" && "$BA[2]" == "-a /"*.app && "$OUT" == *"SSO: e preciso fazer login"* ]] && ok "discreto: sem resposta em 5 s, browser para a frente uma vez, sem 2.o separador, com aviso mesmo com -q" || ko "discreto: frente (rc $rc)" "$BA / $OUT"
-grep -q 'SSO concluido.*browser: trazido para a frente' $VPN_CLI_LOG && ok "discreto: o log diz que veio para a frente" || ko "log frente" "$(grep SSO $VPN_CLI_LOG)"
+(( rc == 0 && $#BA == 2 )) && [[ "$BA[1]" == "-g $LOGIN" && "$BA[2]" == "-a /"*.app && "$OUT" == *"SSO: a login is required"* ]] && ok "discreto: sem resposta em 5 s, browser para a frente uma vez, sem 2.o separador, com aviso mesmo com -q" || ko "discreto: frente (rc $rc)" "$BA / $OUT"
+grep -q 'SSO completed.*browser: brought to the front' $VPN_CLI_LOG && ok "discreto: o log diz que veio para a frente" || ko "log frente" "$(grep SSO $VPN_CLI_LOG)"
 [[ "$OUT$(<$VPN_CLI_LOG)" != *"$TTOK"* && "$OUT$(<$VPN_CLI_LOG)" != *53abdef128473e22* ]] && ok "discreto: nem o token nem o URL do login no ecra ou no log" || ko "discreto: segredo"
 : > $T/front-fail; bg; command rm -f $T/front-fail
 (( rc == 0 && $#BA == 3 )) && [[ "$BA[3]" == "$LOGIN" ]] && ok "discreto: se nao der para ativar o browser, reabre o URL a frente" || ko "discreto: recurso (rc $rc)" "$BA / $OUT"
 cfg "$FC$PK$SS"$'\nFORTICLIENT_SAML_BACKGROUND=no'; bg
-(( rc == 0 && $#BA == 1 )) && [[ "$BA[1]" == "$LOGIN" && "$OUT" == *"conclua o login"* ]] && ok "SAML_BACKGROUND=no: abre logo a frente, como antes" || ko "SAML_BACKGROUND=no (rc $rc)" "$BA / $OUT"
+(( rc == 0 && $#BA == 1 )) && [[ "$BA[1]" == "$LOGIN" && "$OUT" == *"complete the login"* ]] && ok "SAML_BACKGROUND=no: abre logo a frente, como antes" || ko "SAML_BACKGROUND=no (rc $rc)" "$BA / $OUT"
 cfg "$FC"$'\nFORTICLIENT_SAML_BACKGROUND=talvez'; expect "SAML_BACKGROUND invalido -> 3" 3 $VPN status
 reset_fake; print 0.3 > $T/browser-delay
 # 8) Dry-run: nem browser, nem listener, nem gateway; config.
 : > $T/browser.log; : > $T/saml-req.log
 cfg "$FCNU"$'\nFORTICLIENT_AUTH=saml'; expect "SSO: dry-run sem FORTICLIENT_USER -> 11" 11 $VPN up
-contains "SSO: dry-run explica o SSO" "sso:        no modo real, POST https://vpn.example.com:4433/saml_login? e login no browser do sistema (redirect em 127.0.0.1, porta livre)"
-contains "SSO: dry-run diz que o user do EAP e o UID aleatorio" "sso user:   user do EAP = fctUID, o mesmo do saml_login (origem: UUID de hardware; aqui o marcador); o username do SSO e so informativo; password = tokenid do SSO (nunca mostrado)"
+contains "SSO: dry-run explica o SSO" "sso:        in real mode, POST https://vpn.example.com:4433/saml_login? and login in the system browser (redirect at 127.0.0.1, free port)"
+contains "SSO: dry-run diz que o user do EAP e o UID aleatorio" "sso user:   EAP user = fctUID, the same as saml_login's (source: hardware UUID; here the placeholder); the SSO username is informational only; password = SSO tokenid (never shown)"
 [[ ! -s $T/browser.log && ! -s $T/saml-req.log && ! -s $T/no-browser.log ]] && ok "SSO: dry-run nao abre o browser nem fala com o gateway" || ko "SSO: dry-run abriu algo"
 cfg "$FCNU"; expect "SSO: sem SSO, FORTICLIENT_USER continua obrigatorio no up -> 3" 3 $VPN up
 cfg "$FC"$'\nFORTICLIENT_AUTH=kerberos'; expect "SSO: FORTICLIENT_AUTH invalido -> 3" 3 $VPN status
@@ -1897,7 +1897,7 @@ cfg "$FC"$'\nFORTICLIENT_SAML_CA_FILE=rel/ca.pem'; expect "SSO: SAML_CA_FILE rel
 cfg "$FC"$'\nFORTICLIENT_SAML_TOKEN=abc'; expect "SSO: um token no config e recusado -> 3" 3 $VPN status
 cfg "$FC$PK$SS"
 OUT=$(realx env VPN_CLI_FCT_SOCKET=$MOCK VPN_CLI_SAML_BASE=https://evil.example VPN_CLI_SAML_OPEN=$T/fakebrowser $VPN up -t 3 2>&1); rc=$?
-(( rc == 3 )) && [[ "$OUT" == *"VPN_CLI_SAML_BASE so aceita http(s)://127.0.0.1"* ]] && ok "SSO: base de teste fora do loopback -> 3" || ko "SSO: base de teste (rc $rc)" "$OUT"
+(( rc == 3 )) && [[ "$OUT" == *"VPN_CLI_SAML_BASE only accepts http(s)://127.0.0.1"* ]] && ok "SSO: base de teste fora do loopback -> 3" || ko "SSO: base de teste (rc $rc)" "$OUT"
 # Auxiliar: --base http:// fora de 127.0.0.1 e recusado (TLS obrigatorio no real).
 print -rn -- UID-de-teste-0001 | $H saml --base http://example.com --port 0 --timeout 10 >/dev/null 2>&1; (( $? == 2 )) && ok "SSO: auxiliar recusa http:// fora do loopback" || ko "SSO: auxiliar aceitou http://"
 ( cfg_guard $'FORTICLIENT_MODE=real\nFORTICLIENT_PSK_FROM_KEYCHAIN=no\nFORTICLIENT_PASS_FROM_KEYCHAIN=no\nFORTICLIENT_AUTH=saml' ) >/dev/null; (( $? == 0 )) && ok "guarda dos testes: SSO com base/browser de teste aceite" || ko "guarda SSO (aceite)"
@@ -1925,11 +1925,11 @@ mkreal() {  # mkreal <perfil> <vpnname> [CHAVE=valor extra...]
 mkreal iso-a dup
 mkreal iso-b dup
 RSOCK=$T/sem-socket expect "iso-a: procura a PSK na conta do nome do perfil -> 3" 3 realx $VPN up -p iso-a -t 2
-contains "iso-a: conta = nome do perfil" 'conta "iso-a"'
-not_contains "iso-a: sem fallback (nada sob VPNNAME)" "conta antiga"
+contains "iso-a: conta = nome do perfil" 'account "iso-a"'
+not_contains "iso-a: sem fallback (nada sob VPNNAME)" "old account"
 RSOCK=$T/sem-socket expect "iso-b: conta distinta apesar do VPNNAME igual -> 3" 3 realx $VPN up -p iso-b -t 2
-contains "iso-b: conta = nome do perfil" 'conta "iso-b"'
-not_contains "iso-b: nao le a conta de iso-a" 'conta "iso-a"'
+contains "iso-b: conta = nome do perfil" 'account "iso-b"'
+not_contains "iso-b: nao le a conta de iso-a" 'account "iso-a"'
 
 # (2) Partilha explicita: *_ACCOUNT igual em perfis diferentes -> mesma conta, mesmo segredo.
 kc add-generic-password -s $KCS -a conta-partilhada -w "$TPSK" -T /usr/bin/security $KC >/dev/null 2>&1
@@ -1944,10 +1944,10 @@ not_contains "sh2: PSK partilhada encontrada" "nao encontrada"
 #     le-o na mesma (fallback) e avisa para migrar.
 kc add-generic-password -s $KCS -a velho-vpn -w "$TPSK" -T /usr/bin/security $KC >/dev/null 2>&1
 mkreal novo velho-vpn
-RSOCK=$T/sem-socket expect "pre-existente: fallback para a conta antiga le a PSK (passa -> 8)" 8 realx $VPN up -p novo -t 2
-contains "pre-existente: avisa da conta antiga" "conta antiga"
+RSOCK=$T/sem-socket expect "pre-existente: fallback para a old account le a PSK (passa -> 8)" 8 realx $VPN up -p novo -t 2
+contains "pre-existente: avisa da old account" "old account"
 contains "pre-existente: nomeia o VPNNAME antigo" "velho-vpn"
-contains "pre-existente: aponta a conta nova" 'nome do perfil "novo"'
+contains "pre-existente: aponta a conta nova" 'profile name "novo"'
 unfunction mkreal
 unset VPN_CLI_HOME; export VPN_CLI_CONFIG=$sc12; reset_fake; cfg "$FC"
 
@@ -1972,7 +1972,7 @@ for i in {1..20}; do [[ "$(cat $T/fct-accepts)" == 1 ]] && break; sleep 0.1; don
 command rm -f $VPN_CLI_FCT_SOCKET; wait $TRAP_PID 2>/dev/null
 # Inspecao do codigo: o caminho do socket so e usado na definicao, na mensagem
 # do dry-run e dentro de fct_send_real (o unico ponto de envio, 0.9.0).
-uses=$(awk '/^fct_send_real\(\) \{/{f=1} f&&/^}/{f=0; next} !f&&/FCT_SOCKET/{print NR": "$0}' $VPN | grep -v 'readonly FCT_SOCKET=' | grep -v 'NADA enviado; o socket \$FCT_SOCKET')
+uses=$(awk '/^fct_send_real\(\) \{/{f=1} f&&/^}/{f=0; next} !f&&/FCT_SOCKET/{print NR": "$0}' $VPN | grep -v 'readonly FCT_SOCKET=' | grep -v 'NOTHING sent; the socket \$FCT_SOCKET')
 [[ -z "$uses" ]] && ok "FCT_SOCKET so na definicao, no dry-run e em fct_send_real" || ko "usos inesperados de FCT_SOCKET" "$uses"
 ! grep -nE 'zsh/net/socket|zsocket|(^|[[:space:];|&(])(nc|ncat|socat) |/dev/tcp|python.*socket' $VPN && ok "vpn sem clientes de socket proprios (so o auxiliar)" || ko "vpn tem cliente de socket"
 grep -c 'fct_exec "${sargs\[@\]}"' $VPN | grep -qx 1 && ok "um unico ponto que chama o send do auxiliar" || ko "chamadas ao send"
@@ -2039,18 +2039,18 @@ adv=1; for k in FORTICLIENT_SAML FORTICLIENT_SAML_PORT FORTICLIENT_SAML_CA_FILE 
 done
 (( adv )) && ok "perfil expoe as chaves avancadas do FortiClient" || ko "faltam chaves avancadas"
 
-# Segredos: chave com aspeto de segredo recusada no create e no edit; o Keychain-ref passa.
+# Segredos: key that looks like a secret recusada no create e no edit; o Keychain-ref passa.
 expect "create com segredo recusado -> 2" 2 $VPN profile create seg FORTICLIENT_PASSWORD=abc
 expect "edit com segredo recusado -> 2"   2 $VPN profile edit work FORTICLIENT_PSK=abc
 expect "edit Keychain-ref aceite -> 0"     0 $VPN profile edit work FORTICLIENT_PSK_ACCOUNT=conta-work
 grep -qE '^FORTICLIENT_PSK_ACCOUNT=conta-work' $PH/profiles/work && ok "edit persistiu a chave" || ko "edit nao persistiu"
 # Isolamento: editar work nao mexe em casa.
 grep -qE '^FORTICLIENT_VPNNAME=casa-vpn' $PH/profiles/casa && ! grep -qE '^FORTICLIENT_PSK_ACCOUNT=conta-work' $PH/profiles/casa \
-  && ok "isolamento: edit de work nao afeta casa" || ko "isolamento falhou"
+  && ok "isolamento: edit de work nao afeta casa" || ko "isolamento failed"
 # show redige o utilizador sensivel.
 $VPN profile edit work FORTICLIENT_USER=utilizador.teste >/dev/null 2>&1
 OUT=$($VPN profile show work 2>&1)
-[[ "$OUT" == *"FORTICLIENT_USER=<REDIGIDO>"* && "$OUT" != *utilizador.teste* ]] && ok "profile show redige o utilizador" || ko "profile show sem redacao" "$OUT"
+[[ "$OUT" == *"FORTICLIENT_USER=<REDACTED>"* && "$OUT" != *utilizador.teste* ]] && ok "profile show redige o utilizador" || ko "profile show sem redacao" "$OUT"
 
 # up/down/status operam sobre o perfil selecionado, sem misturar estado.
 # Um tunel em 10.0.x existe; work (10.0/16) ve-o ligado, casa (10.99/16) nao.
@@ -2073,7 +2073,7 @@ rmout=$($VPN profile rm -f work 2>&1); rmrc=$?
 (( rmrc == 0 )) && ok "rm -f work (ativo) -> 0" || ko "rm -f work rc=$rmrc" "$rmout"
 [[ ! -e $PH/profiles/work ]] && ok "rm -f apagou o ficheiro" || ko "rm -f nao apagou"
 [[ "$rmout" == *"security delete-generic-password"* ]] && ok "rm da a dica de limpar o Keychain" || ko "rm sem dica" "$rmout"
-cur=$($VPN profile current 2>&1); [[ "$cur" == *"nenhum perfil"* ]] && ok "ativo limpo apos rm do ativo" || ko "ativo nao limpo" "$cur"
+cur=$($VPN profile current 2>&1); [[ "$cur" == *"no profile"* ]] && ok "ativo limpo apos rm do ativo" || ko "ativo nao limpo" "$cur"
 
 print "== 0.19.0: assistente interativo (profile create -i)"
 # O assistente le as respostas do stdin. O caminho (nº de perguntas) muda com
@@ -2096,25 +2096,31 @@ iwiz() {   # NOME CONFIRMA SEED... : aceita todos os defaults, confirma s/n
 # (1) create -i SEM nenhum CHAVE=valor: VPNNAME/SERVER digitados posicionalmente.
 n=$({ repeat 300 print -- '' } | $VPN profile create -i __c2 FORTICLIENT_VPNNAME=x FORTICLIENT_SERVER=gw.ex.com 2>&1 | grep -oE '\([A-Z_][A-Z0-9_]*\) \[' | wc -l | tr -dc 0-9)
 command rm -f $PH/profiles/__c2 2>/dev/null
-OUT=$({ print -- ''; print -- iwvpn; print -- gw.iw.example; repeat $((n-3)) print -- ''; print -- s } | $VPN profile create -i iw 2>&1); rc=$?
+OUT=$({ print -- ''; print -- iwvpn; print -- gw.iw.example; repeat $((n-3)) print -- ''; print -- y } | $VPN profile create -i iw 2>&1); rc=$?
 (( rc == 0 )) && [[ -f $PH/profiles/iw ]] && ok "create -i sem KV grava o perfil" || ko "create -i nao gravou (rc=$rc)" "$OUT"
 grep -qE '^FORTICLIENT_VPNNAME=iwvpn$' $PH/profiles/iw && grep -qE '^FORTICLIENT_SERVER=gw.iw.example$' $PH/profiles/iw \
   && ok "create -i gravou VPNNAME/SERVER digitados" || ko "valores digitados nao gravados" "$(cat $PH/profiles/iw 2>&1)"
 $VPN profile show iw >/dev/null 2>&1 && ok "perfil do assistente e valido" || ko "perfil do assistente invalido"
 OUT=$($VPN profile current 2>&1); [[ "$OUT" == iw ]] && ok "assistente: perfil fica ativo (era o 1.o)" || ko "ativo != iw" "$OUT"
 
-# (2) Cobertura: o assistente pergunta 100% das chaves do config.example (modo
-# manual para incluir ADDR_IP/ADDR_MASK). BACKEND nao e perguntado (e fixo).
-OUT=$(iwiz cov s FORTICLIENT_VPNNAME=covv FORTICLIENT_SERVER=gw.cov.example FORTICLIENT_ADDR_MODE=manual FORTICLIENT_ADDR_IP=10.1.2.3)
+# (2) Cobertura: o assistente pergunta 100% das chaves do config.example, menos as
+# derivadas (MODE/AUTH/XAUTH, que ja nao sao perguntadas desde o #17). Alguns prompts
+# sao condicionais ao ramo SSO, por isso corre-se os dois ramos e junta-se a saida:
+#   SSO=yes cobre os campos de SSO e o FCTUID; SSO=no+username cobre USER e PASS_*.
+# Modo manual para incluir ADDR_IP/ADDR_MASK. BACKEND e as derivadas nao sao perguntadas.
+OUT_SSO=$(iwiz covA y FORTICLIENT_VPNNAME=cova FORTICLIENT_SERVER=gw.cov.example FORTICLIENT_SAML=yes FORTICLIENT_ADDR_MODE=manual FORTICLIENT_ADDR_IP=10.1.2.3)
+OUT_CLS=$(iwiz covB y FORTICLIENT_VPNNAME=covb FORTICLIENT_SERVER=gw.cov.example FORTICLIENT_SAML=no FORTICLIENT_USER=covuser FORTICLIENT_ADDR_MODE=manual FORTICLIENT_ADDR_IP=10.1.2.3)
+OUT="$OUT_SSO"$'\n'"$OUT_CLS"
 miss=()
+auto=(BACKEND FORTICLIENT_MODE FORTICLIENT_AUTH FORTICLIENT_XAUTH)
 for k in "${(@f)$(grep -oE '^[A-Z_][A-Z0-9_]*' $here/../config.example | sort -u)}"; do
-  [[ "$k" == BACKEND ]] && continue
+  (( ${auto[(Ie)$k]} )) && continue
   [[ "$OUT" == *"($k) ["* ]] || miss+=("$k")
 done
-(( ${#miss} == 0 )) && ok "assistente pergunta 100% das chaves (inclui ADDR_IP/MASK no manual)" || ko "assistente nao cobre todas" "${miss[*]}"
+(( ${#miss} == 0 )) && ok "assistente pergunta 100% das chaves nao-derivadas (SSO e classico, ADDR_IP/MASK no manual)" || ko "assistente nao cobre todas" "${miss[*]}"
 
 # (3) Valor semeado flui pelo Enter e o ficheiro nao fica com linhas duplicadas.
-iwiz dh s FORTICLIENT_VPNNAME=dhv FORTICLIENT_SERVER=gw.dh.example FORTICLIENT_P1_DHGROUP=14 >/dev/null 2>&1
+iwiz dh y FORTICLIENT_VPNNAME=dhv FORTICLIENT_SERVER=gw.dh.example FORTICLIENT_P1_DHGROUP=14 >/dev/null 2>&1
 [[ "$(grep -c '^FORTICLIENT_P1_DHGROUP=' $PH/profiles/dh)" == 1 ]] && grep -qE '^FORTICLIENT_P1_DHGROUP=14$' $PH/profiles/dh \
   && ok "assistente: valor semeado flui, chave com digito sem duplicar" || ko "dup ou valor errado" "$(grep DHGROUP $PH/profiles/dh 2>&1)"
 dups=$(grep -oE '^[A-Z_][A-Z0-9_]*=' $PH/profiles/dh | sort | uniq -d)
@@ -2122,23 +2128,23 @@ dups=$(grep -oE '^[A-Z_][A-Z0-9_]*=' $PH/profiles/dh | sort | uniq -d)
 
 # (4/5) Validacao em tempo real: VPNNAME invalido e reperguntado e corrigido.
 n=$(iwiz_count FORTICLIENT_SERVER=gw.rp.example FORTICLIENT_VPNNAME=seedok)
-OUT=$({ print -- ''; print -- 'nome invalido'; print -- boa-vpn; repeat $((n-2)) print -- ''; print -- s } | $VPN profile create -i rp FORTICLIENT_SERVER=gw.rp.example 2>&1)
-grep -qE '^FORTICLIENT_VPNNAME=boa-vpn$' $PH/profiles/rp && [[ "$OUT" == *invalido* ]] \
-  && ok "assistente: valor invalido e reperguntado ate ser valido" || ko "repergunta/validacao falhou" "$OUT"
+OUT=$({ print -- ''; print -- 'nome invalido'; print -- boa-vpn; repeat $((n-2)) print -- ''; print -- y } | $VPN profile create -i rp FORTICLIENT_SERVER=gw.rp.example 2>&1)
+grep -qE '^FORTICLIENT_VPNNAME=boa-vpn$' $PH/profiles/rp && [[ "$OUT" == *invalid* ]] \
+  && ok "assistente: valor invalido e reperguntado ate ser valido" || ko "repergunta/validacao failed" "$OUT"
 
 # (6) Segredos: a seccao so pede referencias ao Keychain; o ficheiro nunca tem o
 # segredo; o utilizador sensivel e redigido no prompt e no resumo (nunca em claro).
-OUT=$(iwiz sec s FORTICLIENT_VPNNAME=secv FORTICLIENT_SERVER=gw.sec.example FORTICLIENT_USER=segredo.user)
-[[ "$OUT" == *"referencias ao Keychain"* ]] && ok "assistente: segredos so por referencia" || ko "seccao de segredos" "$OUT"
+OUT=$(iwiz sec y FORTICLIENT_SAML=no FORTICLIENT_VPNNAME=secv FORTICLIENT_SERVER=gw.sec.example FORTICLIENT_USER=segredo.user)
+[[ "$OUT" == *"Keychain references only"* ]] && ok "assistente: segredos so por referencia" || ko "seccao de segredos" "$OUT"
 grep -qiE '^(FORTICLIENT_)?(PSK|PASSWORD|SECRET|TOKEN)=' $PH/profiles/sec && ko "perfil do assistente tem segredo!" "$(cat $PH/profiles/sec 2>&1)" || ok "perfil do assistente sem chaves de segredo"
-[[ "$OUT" == *"FORTICLIENT_USER=<REDIGIDO>"* && "$OUT" != *segredo.user* ]] && ok "assistente nao mostra o utilizador em claro" || ko "assistente vaza o utilizador" "$OUT"
+[[ "$OUT" == *"FORTICLIENT_USER=<REDACTED>"* && "$OUT" != *segredo.user* ]] && ok "assistente nao mostra o utilizador em claro" || ko "assistente vaza o utilizador" "$OUT"
 
 # (7) Cancelar no resumo ('n') nao grava nada.
 OUT=$(iwiz cancelme n FORTICLIENT_VPNNAME=cv FORTICLIENT_SERVER=gw.c.example)
-[[ "$OUT" == *cancelado* && ! -e $PH/profiles/cancelme ]] && ok "assistente: 'n' no resumo nao grava" || ko "cancelamento falhou" "$OUT"
+[[ "$OUT" == *cancelled* && ! -e $PH/profiles/cancelme ]] && ok "assistente: 'n' no resumo nao grava" || ko "cancelamento failed" "$OUT"
 
 # (8) --interactive (forma longa) e recusa de nome existente antes de ler o stdin.
-iwiz lf s FORTICLIENT_VPNNAME=lfv FORTICLIENT_SERVER=gw.lf.example >/dev/null 2>&1
+iwiz lf y FORTICLIENT_VPNNAME=lfv FORTICLIENT_SERVER=gw.lf.example >/dev/null 2>&1
 [[ -f $PH/profiles/lf ]] && ok "assistente grava um 2.o perfil (lf) sem roubar o ativo" || ko "lf nao gravou"
 OUT=$($VPN profile current 2>&1); [[ "$OUT" == iw ]] && ok "assistente: ativo continua 'iw' apos 2.o create" || ko "ativo mudou" "$OUT"
 expect "create -i nome existente -> 2" 2 $VPN profile create -i iw
@@ -2148,7 +2154,7 @@ expect "create --interactive backend invalido -> 2" 2 $VPN profile create --inte
 PH2=$T/phome2; export VPN_CLI_HOME=$PH2; mkdir -p $PH2
 print -r -- $'BACKEND=forticlient\nFORTICLIENT_VPNNAME=legado\nFORTICLIENT_SERVER=gw.legado.example\nFORTICLIENT_PSK_FROM_KEYCHAIN=no\nFORTICLIENT_PASS_FROM_KEYCHAIN=no' > $PH2/config; chmod 600 $PH2/config
 expect "legado: config le o ficheiro unico -> 0" 0 $VPN config; contains "legado aponta ao config antigo" "$PH2/config"
-OUT=$($VPN profile list 2>&1); [[ "$OUT" == *"config legado"* ]] && ok "list deteta o config legado" || ko "list sem legado" "$OUT"
+OUT=$($VPN profile list 2>&1); [[ "$OUT" == *"legacy config"* ]] && ok "list deteta o config legado" || ko "list sem legado" "$OUT"
 expect "migrate -> 0" 0 $VPN profile migrate
 [[ -f $PH2/profiles/default && ! -e $PH2/config ]] && ok "migrate moveu legado -> perfil default" || ko "migrate nao moveu"
 OUT=$($VPN profile current 2>&1); [[ "$OUT" == default ]] && ok "apos migrate o ativo e 'default'" || ko "ativo != default" "$OUT"

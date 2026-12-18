@@ -5,7 +5,7 @@ Uso:  python3 -I tests/pktchk.py <pacote.bin> A|B|disconnect [--server H] [--vpn
 
   --server   host esperado no campo server (omissao: vpn.example.com)
   --vpnname  nome do perfil esperado (omissao: example-vpn)
-  --user     utilizador esperado na opcao A (omissao: "<REDIGIDO>", o do modo
+  --user     utilizador esperado na opcao A (omissao: "<REDACTED>", o do modo
              simulado; no modo real e o FORTICLIENT_USER)
 
 Compara TODOS os bytes do pacote com o esperado, montado aqui a partir das
@@ -75,7 +75,7 @@ def size_of(t):
     return 4 if t == "u32" else t[1]
 
 
-def build_expected(mode, server, vpnname, user="<REDIGIDO>", psk="", password="x"):
+def build_expected(mode, server, vpnname, user="<REDACTED>", psk="", password="x"):
     names = {}  # offset -> nome, para as mensagens de erro
 
     def mark(name, off, n):
@@ -135,7 +135,7 @@ def main():
     ap.add_argument("mode", choices=["A", "B", "disconnect"])
     ap.add_argument("--server", default="vpn.example.com")
     ap.add_argument("--vpnname", default="example-vpn")
-    ap.add_argument("--user", default="<REDIGIDO>")
+    ap.add_argument("--user", default="<REDACTED>")
     # A PSK esperada le-se de um ficheiro (nunca do argv, mesmo nos testes).
     ap.add_argument("--psk-file", default=None)
     ap.add_argument("--password-file", default=None)
